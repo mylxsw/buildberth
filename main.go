@@ -1,0 +1,254 @@
+// BuildBerth runs a Git commit in a stable, exclusively leased build directory.
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"math"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const usage = `BuildBerth · persistent local build workspaces
+
+  buildberth run --project NAME --profile NAME [options] -- COMMAND [ARGS...]
+  buildberth status
+  buildberth prune [--days 30] [--apply]
+
+Run from a clean Git checkout or choose a committed revision with --ref.
+Set BUILDBERTH_HOME to a private directory outside your checkouts.`
+
+type config struct {
+	project, profile, ref string
+	keep, command         []string
+	swift                 bool
+	slots                 int
+	wait, timeout         float64
+}
+
+var label = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,96}$`)
+
+func valid(s string) bool {
+	return label.MatchString(s) && s != "." && s != ".." && !strings.EqualFold(s, ".git")
+}
+func main() {
+	code, err := cli(os.Args[1:])
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "buildberth:", err)
+	}
+	os.Exit(code)
+}
+
+func cli(args []string) (int, error) {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, usage)
+		return 2, nil
+	}
+	fs := flag.NewFlagSet("buildberth "+args[0], flag.ContinueOnError)
+	var c config
+	switch args[0] {
+	case "-h", "--help", "help":
+		fmt.Println(usage)
+		return 0, nil
+	case "status", "prune":
+		prune := args[0] == "prune"
+		var days int
+		var apply bool
+		if prune {
+			fs.IntVar(&days, "days", 30, "minimum idle age in days")
+			fs.BoolVar(&apply, "apply", false, "delete idle contents instead of previewing")
+		}
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2, err
+		}
+		if fs.NArg() != 0 || days < 0 || days > 100000 {
+			return 2, errors.New("invalid arguments")
+		}
+		if err := inspect(prune, days, apply); err != nil {
+			return 125, err
+		}
+		return 0, nil
+	case "run":
+		fs.StringVar(&c.project, "project", "", "shared project ID (required)")
+		fs.StringVar(&c.profile, "profile", "", "build configuration key (required)")
+		fs.StringVar(&c.ref, "ref", "", "commit to build, ignoring local edits (default clean HEAD)")
+		fs.BoolVar(&c.swift, "swift", false, "include Swift, SDK and package identity")
+		fs.Func("keep", "retain a top-level output directory (repeatable)", func(s string) error {
+			if !valid(s) {
+				return errors.New("expected a directory name, not a path")
+			}
+			c.keep = append(c.keep, s)
+			return nil
+		})
+		fs.IntVar(&c.slots, "slots", 1, "maximum eligible slots per pool")
+		fs.Float64Var(&c.wait, "wait", 300, "queue deadline in seconds")
+		fs.Float64Var(&c.timeout, "timeout", 0, "command deadline in seconds (0 disables)")
+		end := slices.Index(args, "--")
+		if end < 0 {
+			end = len(args)
+		}
+		if err := fs.Parse(args[1:end]); err != nil {
+			return 2, err
+		}
+		if fs.NArg() != 0 || end+1 >= len(args) {
+			return 2, errors.New("supply -- followed by a command")
+		}
+		if !valid(c.project) || !valid(c.profile) {
+			return 2, errors.New("supply simple names for --project and --profile")
+		}
+		if c.slots < 1 || c.slots > 32 || !(c.wait >= 0 && c.wait <= 1e9 && c.timeout >= 0 && c.timeout <= 1e9) {
+			return 2, errors.New("invalid slot count or duration")
+		}
+		c.command = args[end+1:]
+		return run(c)
+	default:
+		return 2, errors.New(usage)
+	}
+}
+
+func elapsed(start time.Time) float64 { return math.Round(time.Since(start).Seconds()*1000) / 1000 }
+func run(c config) (int, error) {
+	start := time.Now()
+	tree, commit, err := snapshot(c)
+	if err != nil {
+		return 125, err
+	}
+	pool, err := poolPath(c, tree)
+	if err != nil {
+		return 125, err
+	}
+	queued := time.Now()
+	slot, lock, err := acquire(pool, c.slots, time.Duration(c.wait*1e9))
+	if err != nil {
+		return 125, err
+	}
+	defer lock.Close()
+	acquired := time.Now()
+	src := filepath.Join(slot, "src")
+	previous, err := readState(slot)
+	if err != nil {
+		return 125, err
+	}
+	if _, err := os.Lstat(src); !os.IsNotExist(err) {
+		if previous == nil {
+			return 125, errors.New("refusing unmanaged slot")
+		}
+		if err := checkDir(src); err != nil {
+			return 125, err
+		}
+	}
+	state := record{Format: 1, Project: c.project, Profile: c.profile, Slot: slotNumber(slot), Commit: commit, Wait: elapsed(queued)}
+	var keep []string
+	if previous != nil {
+		state.Previous = &previous.Commit
+		if previous.Clean {
+			keep = c.keep
+		}
+	}
+	// A crash at any point after this write makes the next run drop all outputs.
+	if err := state.save(slot); err != nil {
+		return 125, err
+	}
+	if err := makeDir(src); err != nil {
+		return 125, err
+	}
+	if err := syncTree(src, tree, keep, &state); err != nil {
+		return 125, err
+	}
+	state.Sync = elapsed(acquired)
+	fmt.Fprintf(os.Stderr, "buildberth: %s slot=%d written=%d unchanged=%d\n", commit, state.Slot, state.Written, state.Unchanged)
+	ready := time.Now()
+	code, err := execute(c, src, lock, commit)
+	state.Command = elapsed(ready)
+	state.Total = elapsed(start)
+	state.Exit = &code
+	state.Clean = code == 0 && err == nil
+	if saveErr := state.save(slot); saveErr != nil {
+		return 125, saveErr
+	}
+	if encodeErr := json.NewEncoder(os.Stderr).Encode(state); encodeErr != nil {
+		return 125, encodeErr
+	}
+	return code, err
+}
+
+func execute(c config, src string, lock *os.File, commit string) (int, error) {
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(signals)
+	cmd := exec.Command(c.command[0], c.command[1:]...)
+	cmd.Dir = src
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GIT_") && !strings.HasPrefix(kv, "PWD=") && !strings.HasPrefix(kv, "BUILDBERTH_COMMIT=") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	cmd.Env = append(cmd.Env, "PWD="+src, "BUILDBERTH_COMMIT="+commit)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.ExtraFiles = []*os.File{lock}
+	if err := cmd.Start(); err != nil {
+		return 125, err
+	}
+	var timeout <-chan time.Time
+	if c.timeout > 0 {
+		timer := time.NewTimer(time.Duration(c.timeout * 1e9))
+		defer timer.Stop()
+		timeout = timer.C
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	var code int
+	select {
+	case err := <-done:
+		done = nil
+		if err != nil {
+			if cmd.ProcessState == nil {
+				return 125, err
+			}
+			status := cmd.ProcessState.Sys().(syscall.WaitStatus)
+			code = status.ExitStatus()
+			if status.Signaled() {
+				code = 128 + int(status.Signal())
+			}
+		}
+	case sig := <-signals:
+		code = 128 + int(sig.(syscall.Signal))
+	case <-timeout:
+		code = 124
+	}
+	// Wait reaps the leader concurrently. Only probe the group after it was reaped.
+	pgid := -cmd.Process.Pid
+	if err := syscall.Kill(pgid, syscall.SIGTERM); err != syscall.ESRCH {
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			select {
+			case <-done:
+				done = nil
+			case <-time.After(25 * time.Millisecond):
+			}
+			if done == nil && syscall.Kill(pgid, 0) == syscall.ESRCH {
+				return code, nil
+			}
+		}
+		if err := syscall.Kill(pgid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+			return 125, err
+		}
+	}
+	if done != nil {
+		<-done
+	}
+	return code, nil
+}

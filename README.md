@@ -1,64 +1,91 @@
 # BuildBerth
 
-Give short-lived Git clones a stable place to build. BuildBerth runs a command against a pinned commit in a local directory that can keep compiler outputs between jobs. It needs Python 3.10+, Git and a local POSIX filesystem with advisory file locks. No daemon or special copy-on-write filesystem required.
+Run a committed revision in a stable local workspace, even when each job starts in a fresh clone.
 
-**Experimental.** Use trusted repositories and commands on the same machine under one account. This tool runs code with your permissions. It is not a sandbox.
+BuildBerth keeps the paths your compiler remembers. Give trusted clones the same project name and build profile, and they can reuse incremental output without sharing a checkout. Each job gets an exclusive slot and runs its own command.
+
+**One binary per platform · macOS and Linux · Intel and Arm64 · no daemon**
+
+## Install
+
+With Go 1.23 or newer, install the CLI into your Go bin directory.
+
+~~~sh
+go install github.com/mylxsw/buildberth@latest
+~~~
+
+Or build from a checkout and copy the resulting executable to a machine with the same OS and architecture.
+
+~~~sh
+CGO_ENABLED=0 go build -trimpath -o buildberth .
+./buildberth --help
+~~~
+
+At runtime you need Git and the tools your build command uses. Choose a local filesystem with advisory file locking. Run only trusted code under a single user account. BuildBerth is not a sandbox.
+
+## Your first build
+
+Run this from a clean checkout of a project whose build writes to a top-level directory named `out`.
+
+~~~sh
+buildberth run --project editor --profile debug --keep out -- make test
+~~~
+
+Run it again from another clone. The default single slot has the same absolute path. Unchanged inputs keep their timestamps, the previous successful build’s `out/` stays in place, and `make test` runs again.
 
 ~~~text
-clone A @ abc  ─┐                     ┌─ slot 1  src/ + .build/
-                ├─ project + profile ─┤
-clone B @ def  ─┘                     └─ slot 2  src/ + .build/  (optional)
+Clone A at 3b710cd ─┐
+                    ├── editor / debug ── slot 1 ── src/ + out/
+Clone B at e5af102 ─┘                       ↑
+                                one writer at a time
 ~~~
 
-## Try it
-
-Clone this repository outside your project. Run the script from inside a Git checkout. No Python packages are required.
+For a Swift package, include toolchain and SDK information in the pool key and keep the package build directory.
 
 ~~~sh
-git clone https://github.com/mylxsw/buildberth.git "$HOME/buildberth"
-cd /path/to/your/swift-package
-python3 "$HOME/buildberth/buildberth.py" run --project widget --profile debug \
-  --swift --keep .build -- swift test --filter ParserTests
+buildberth run --project editor --profile swift-debug --swift --keep .build \
+  --slots 2 --wait 120 --timeout 900 -- swift test --filter ParserTests
 ~~~
 
-Repeat in a second clone of the same project using the same project name and profile. The default single slot has the same absolute path in both runs. Unchanged tracked files retain timestamps. The test command always runs, even for an identical commit. For a non-Swift project, omit `--swift` and specify your own compatible profile.
+## How a run works
+
+1. **Pin the input.** BuildBerth resolves a Git commit before waiting for a slot. A dirty checkout stops the run by default. Use `--ref HEAD` to deliberately ignore local edits, or `--ref <sha>` to select an exact commit.
+2. **Lease a slot.** Project, profile, OS, architecture and retention list identify a pool. Use distinct project names for unrelated code and change the profile whenever incompatible flags, dependencies or environments change. All callers should agree on the number of slots.
+3. **Refresh the files.** Only committed file bytes and executable bits are copied. Edited or missing inputs are repaired. Untracked outputs outside the retention list are removed at the next sync. The caller’s working tree remains untouched.
+4. **Run the command.** Arguments after `--` are passed directly. The working directory is the slot’s source root. The environment includes `BUILDBERTH_COMMIT`. Use relative paths and foreground commands.
+5. **Record the result.** Standard output belongs to the command. Standard error includes a start line and a final JSON record with the commit, slot, file counts, queue time, sync time, command time, total time and exit code. Capture it alongside the actual test output. File counts measure synchronization, not compiler cache hits.
+
+### Options
+
+| Option | Behavior |
+| --- | --- |
+| `--keep NAME` | Retain a top-level output directory after success. Repeat for additional directories. Never retain inputs, secrets or test results. |
+| `--slots N` | Try up to N slots in this pool, from 1 through 32. Defaults to 1. Each additional slot starts with its own empty cache. |
+| `--wait SECONDS` | Wait up to 300 seconds by default. Use 0 to fail immediately when busy. |
+| `--timeout SECONDS` | Limit command execution. Defaults to 0, which disables the deadline. |
+| `--swift` | Add the Swift path and version, root manifest and resolution file, SDK settings and selected build environment values to the key. |
+
+## Manage storage
+
+Use a private storage directory outside your repositories. The default is `~/.buildberth/pools-v1`. Set `BUILDBERTH_HOME` to an absolute path to change the parent directory. Existing v1 slots remain usable with matching inputs and settings.
 
 ~~~sh
-python3 "$HOME/buildberth/buildberth.py" run --project engine --profile rust-stable-debug \
-  --keep target --slots 2 --wait 120 --timeout 900 -- cargo test parser
+buildberth status
+buildberth prune --days 30
+buildberth prune --days 30 --apply
 ~~~
 
-Optional local install with `python3 -m pip install .` in a virtual environment gives you the `buildberth` command.
+Status prints the last record for each slot as JSON lines. A false `clean` value can mean a running, interrupted or failed job. Preview cleanup before applying it. Pruning skips locked slots and keeps the lock files intact.
 
-## What runs
+## Recovery and boundaries
 
-1. By default a dirty checkout is rejected. Commit your work locally, or pass `--ref HEAD` or a specific revision to deliberately ignore edits. Git resolves the commit before queueing. Only committed blob bytes and executable bits are copied. No Git metadata, ignored files, clean/smudge filters or LFS expansion. Symlinks, submodules and ambiguous case or Unicode names are rejected.
-2. All callers must agree on a project ID and a profile. Use distinct IDs for unrelated repositories. Each pool key includes the OS, architecture, exact profile and retention list. `--swift` adds Swift path and version, root package manifest and resolution file, selected environment settings, and on macOS the SDK path and version. Change the profile for other relevant flags, SDKs, environment or compiler changes.
-3. The first free slot is locked. Set the same `--slots` on each caller. Limits apply per pool, not machine-wide. The default queue deadline is 300 seconds. No FIFO guarantee.
-4. Before each run the slot is reconciled with the commit. Only specified top-level output directories survive a previous success. Repeat `--keep` as needed. Never retain source directories, credentials, reports or test results. Untracked files are removed on the **next** sync. An unsuccessful or interrupted run invalidates retained directories on that slot's next use.
-5. The command runs in the slot with `BUILDBERTH_COMMIT` set. Arguments are passed directly, with no shell interpolation. Use foreground commands, relative paths and a build system that tracks its inputs correctly. Do not run background services, detach processes or edit the managed directory. The snapshot isolates edits in the original checkout, not edits made by the command itself.
-
-The command's standard output is untouched. Standard error includes a start line and a final JSON record with the commit, slot number, sync counts, timing in seconds and exit code. Archive that record with the actual test output. Counts describe file synchronization, **not** compiler cache hits. Treat missing records as incomplete. An interrupted coordinator can leave an incomplete state. Check for orphaned processes before reusing a slot after a forced kill.
-
-## Operations
-
-~~~sh
-python3 "$HOME/buildberth/buildberth.py" status
-python3 "$HOME/buildberth/buildberth.py" prune --days 30
-# Review candidates before applying. Active locks are skipped.
-python3 "$HOME/buildberth/buildberth.py" prune --days 30 --apply
-~~~
-
-State lives under `~/.buildberth/pools-v1`. Set `BUILDBERTH_HOME` to an absolute private directory outside your repositories to relocate it. The pool contains source code and persistent outputs. Keep its permissions private. Status prints the latest state per slot. A false `clean` value means running, interrupted or failed. It is not a live process check. Pruning is explicit and removes idle slot contents while preserving lock files. It has no automatic schedule.
-
-The command exit code is propagated. BuildBerth uses 125 for setup or lease failures, 124 for command timeout, and 128 plus signal number for interrupted commands. The default command timeout is disabled. Subprocesses that detach from their process group or drop the inherited lock descriptor can outlive forced termination.
-
-## Choose a tool
-
-If your agents use linked worktrees, start with [Warm](https://github.com/theblixguy/warm-worktrees) or [xcslot](https://github.com/ertembiyik/xcslot). Read the [alternatives and evaluation protocol](docs/research.md) for the narrower use case here.
+- Command exit codes pass through. Setup or lease failures return 125, timeouts return 124, and interrupted commands return 128 plus the signal number. A missing final record means the run is incomplete.
+- After a failed or interrupted build, the next sync drops retained outputs in that slot. Do not detach workers or run background services. Check for orphaned processes after a forced kill.
+- Snapshots exclude Git metadata, uncommitted changes and ignored files. They do not expand large-file pointers or run checkout filters. Symlinks, submodules, non-UTF-8 paths and ambiguous case or Unicode names are unsupported.
+- Reuse depends on your build system tracking its inputs. Verify a change and a rollback against clean reference results before adopting a profile. Compare identical test selections and actual execution counts when measuring performance.
 
 ## Development
 
-Run `python3 -m unittest discover -s tests -v`. The tests use temporary Git repositories. The incremental example requires Make. For changes to lifecycle or caching, include a regression test and the exact operating system and toolchain used. Keep private paths, environment values and logs out of public reports.
+Run `go test .` to exercise temporary Git repositories, concurrency, cancellation and recovery. Run `make dist` to create self-contained archives and checksums for both platforms. Builds are local and do not publish anything.
 
 [MIT license](LICENSE)
