@@ -177,6 +177,20 @@ def lease(pool, slots, wait):
         time.sleep(min(remaining, 0.1))
 
 
+def stop_group(child):
+    # A foreground command can leave workers writing into the next build.
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(child.pid, signal.SIGTERM)
+        for _ in range(20):
+            time.sleep(0.05)
+            # On macOS a group containing only an unreaped leader can give
+            # EPERM for signal 0. Reap it before probing for surviving workers.
+            if child.poll() is not None:
+                os.killpg(child.pid, 0)
+        os.killpg(child.pid, signal.SIGKILL)
+    child.wait()
+
+
 def execute(command, cwd, lock, commit, timeout):
     interrupted = []
     def cancel(signum, frame):
@@ -200,18 +214,12 @@ def execute(command, cwd, lock, commit, timeout):
                 pass
         return 128 + interrupted[0] if interrupted else 124
     finally:
-        if child is not None:
-            # Foreground commands must not leave workers writing into the next build.
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(child.pid, signal.SIGTERM)
-                for _ in range(20):
-                    child.poll()
-                    time.sleep(0.05)
-                    os.killpg(child.pid, 0)
-                os.killpg(child.pid, signal.SIGKILL)
-            child.wait()
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
+        try:
+            if child is not None:
+                stop_group(child)
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
 
 
 def prune(days, apply):

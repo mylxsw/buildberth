@@ -2,14 +2,47 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
+
+import buildberth
 
 CLI = [sys.executable, str(Path(__file__).resolve().parents[1] / "buildberth.py")]
 PYTHON = [sys.executable, "-c"]
+
+
+class Cleanup(unittest.TestCase):
+    @mock.patch("buildberth.time.sleep")
+    @mock.patch("buildberth.os.killpg")
+    def test_reap_before_probing_group(self, killpg, sleep):
+        child = mock.Mock(pid=42)
+        child.poll.side_effect = [None, -signal.SIGTERM]
+
+        def probe(pid, sig):
+            if sig == 0:
+                if child.poll.call_count < 2:
+                    raise PermissionError("unreaped group leader")
+                raise ProcessLookupError
+
+        killpg.side_effect = probe
+        buildberth.stop_group(child)
+        self.assertEqual(killpg.call_args_list, [mock.call(42, signal.SIGTERM), mock.call(42, 0)])
+        child.wait.assert_called_once_with()
+
+    @mock.patch("buildberth.time.sleep")
+    @mock.patch("buildberth.os.killpg")
+    def test_escalate_for_surviving_workers(self, killpg, sleep):
+        child = mock.Mock(pid=42)
+        child.poll.return_value = 0
+        buildberth.stop_group(child)
+        self.assertIn(mock.call(42, 0), killpg.call_args_list)
+        self.assertEqual(killpg.call_args, mock.call(42, signal.SIGKILL))
+        child.wait.assert_called_once_with()
 
 
 class Pool(unittest.TestCase):
@@ -133,7 +166,9 @@ class Pool(unittest.TestCase):
         for code, script, opts in [(7, "raise SystemExit(7)", []),
                                    (124, "import time; time.sleep(5)", ["--timeout", ".35"])]:
             self.script('import os; os.mkdir(".build"); ' + script, expected=code, options=opts)
-            self.assertFalse(self.status()[0]["clean"])
+            state = self.status()[0]
+            self.assertFalse(state["clean"])
+            self.assertEqual(state["exit_code"], code)
             self.script('import os; assert not os.path.exists(".build")')
 
     def test_lock_cancel_and_reacquire(self):
@@ -144,6 +179,9 @@ class Pool(unittest.TestCase):
         self.assertEqual(len(self.status()), 2)
         proc.terminate()
         self.assertEqual(proc.wait(timeout=5), 143)
+        state = next(s for s in self.status() if s["slot"] == 1)
+        self.assertFalse(state["clean"])
+        self.assertEqual(state["exit_code"], 143)
         self.script("pass", options=["--wait", "0"])
 
     def test_prune_preview_and_apply(self):
