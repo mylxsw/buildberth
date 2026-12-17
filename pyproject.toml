@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "buildberth"
+version = "0.1.0"
+description = "Pinned Git builds in stable, exclusive directories across clones"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {file = "LICENSE"}
+dependencies = []
+
+[project.scripts]
+buildberth = "buildberth:main"
+
+[tool.setuptools]
+py-modules = ["buildberth"]
