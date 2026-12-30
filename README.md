@@ -1,6 +1,6 @@
 # BuildBerth
 
-Run a committed revision in a stable local workspace, even when each job starts in a fresh clone.
+Run a committed revision or your current edits in a stable local workspace, even when each job starts in a fresh clone.
 
 BuildBerth keeps the paths your compiler remembers. Give trusted clones the same project name and build profile, and they can reuse incremental output without sharing a checkout. Each job gets an exclusive slot and runs its own command.
 
@@ -49,9 +49,9 @@ buildberth run --project editor --profile swift-debug --swift --keep .build \
 
 ## How a run works
 
-1. **Pin the input.** BuildBerth resolves a Git commit before waiting for a slot. A dirty checkout stops the run by default. Use `--ref HEAD` to deliberately ignore local edits, or `--ref <sha>` to select an exact commit.
+1. **Pin the input.** By default, BuildBerth resolves clean HEAD before waiting for a slot. Use `--ref HEAD` to build committed HEAD from a dirty checkout, or `--ref <sha>` to select an exact commit. Use `--worktree` for local edits.
 2. **Lease a slot.** Project, profile, OS, architecture and retention list identify a pool. Use distinct project names for unrelated code and change the profile whenever incompatible flags, dependencies or environments change. All callers should agree on the number of slots.
-3. **Refresh the files.** Only committed file bytes and executable bits are copied. Edited or missing inputs are repaired. Untracked outputs outside the retention list are removed at the next sync. The caller’s working tree remains untouched.
+3. **Refresh the files.** BuildBerth copies the selected bytes and executable bits. Edited or missing slot inputs are repaired. Untracked outputs outside the retention list are removed at the next sync. The caller’s working tree remains untouched.
 4. **Run the command.** Arguments after `--` are passed directly. The working directory is the slot’s source root. The environment includes `BUILDBERTH_COMMIT`. Use relative paths and foreground commands.
 5. **Record the result.** Standard output belongs to the command. Standard error includes a start line and a final JSON record with the commit, slot, file counts, queue time, sync time, command time, total time and exit code. Capture it alongside the actual test output. File counts measure synchronization, not compiler cache hits.
 
@@ -59,11 +59,26 @@ buildberth run --project editor --profile swift-debug --swift --keep .build \
 
 | Option | Behavior |
 | --- | --- |
+| `--worktree` | Build the current working files selected by the Git index. Mutually exclusive with `--ref`. |
+| `--include FILE` | In worktree mode, add one non-ignored untracked file by its exact path relative to the repository root. Repeat for additional files. |
 | `--keep NAME` | Retain a top-level output directory after success. Repeat for additional directories. Never retain inputs, secrets or test results. |
 | `--slots N` | Try up to N slots in this pool, from 1 through 32. Defaults to 1. Each additional slot starts with its own empty cache. |
 | `--wait SECONDS` | Wait up to 300 seconds by default. Use 0 to fail immediately when busy. |
 | `--timeout SECONDS` | Limit command execution. Defaults to 0, which disables the deadline. |
 | `--swift` | Add the Swift path and version, root manifest and resolution file, SDK settings and selected build environment values to the key. |
+
+## Build local edits
+
+~~~sh
+buildberth run --project editor --profile debug --worktree --keep out \
+  --include 'src/new file.c' -- make test
+~~~
+
+- The Git index selects paths. BuildBerth copies their current on-disk bytes, including any edits made after staging. Staged additions and files marked with `git add -N` are selected automatically. A staged deletion removes that path from the selection. An indexed file missing on disk is also omitted.
+- Use `--include` for individual untracked files you want in this run. Ignored untracked files and directories are rejected. A tracked file is still an input if it matches an ignore rule. Use a full checkout with any merge conflicts resolved.
+- BuildBerth captures the selected files before queueing. Save your edits before starting a run, since capture reads files individually. The temporary capture is discarded after sync. Selected bytes can remain in the private slot until a later sync or prune. Use `--keep` for build outputs only.
+- Worktree runs reuse successful outputs and unchanged source timestamps within their own pool. With retained outputs, changing a file in the same second as the previous run can add up to one second before the write. This lets tools with whole-second timestamp resolution detect the change. Commit builds use their original pool.
+- Worktree runs report `"input":"worktree"` and set `BUILDBERTH_INPUT=worktree`. Their `BUILDBERTH_COMMIT` identifies the base HEAD. Use `--ref <sha>` for reproducible CI or a committed rollback. Run the project command directly in your checkout for a native build.
 
 ## Share dependency caches across projects
 
@@ -107,7 +122,7 @@ Preview cleanup before applying it. Omit `--project` to consider all projects. T
 
 - Command exit codes pass through. Setup or lease failures return 125, timeouts return 124, and interrupted commands return 128 plus the signal number. A missing final record means the run is incomplete.
 - After a failed or interrupted build, the next sync drops retained outputs in that slot. Do not detach workers or run background services. Check for orphaned processes after a forced kill.
-- Snapshots exclude Git metadata, uncommitted changes and ignored files. They do not expand large-file pointers or run checkout filters. Symlinks, submodules, non-UTF-8 paths and ambiguous case or Unicode names are unsupported.
+- Snapshots exclude Git metadata and ignored untracked files. Commit builds read Git blob bytes. Worktree builds read the bytes already on disk. BuildBerth runs no checkout filters. Symlinks, submodules, non-UTF-8 paths and ambiguous case or Unicode names are unsupported.
 - Reuse depends on your build system tracking its inputs. Verify a change and a rollback against clean reference results before adopting a profile. Compare identical test selections and actual execution counts when measuring performance.
 
 ## Development

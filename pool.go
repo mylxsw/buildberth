@@ -25,6 +25,7 @@ type record struct {
 	Profile   string  `json:"profile"`
 	Slot      int     `json:"slot"`
 	Commit    string  `json:"commit"`
+	Input     string  `json:"input,omitempty"`
 	Previous  *string `json:"previous"`
 	Clean     bool    `json:"clean"`
 	Written   int     `json:"written"`
@@ -35,6 +36,7 @@ type record struct {
 	Command   float64 `json:"command_s"`
 	Total     float64 `json:"total_s"`
 	Exit      *int    `json:"exit_code,omitempty"`
+	savedAt   time.Time
 }
 
 // Keep the v1 pool key byte-for-byte stable. The original format uses
@@ -93,6 +95,9 @@ func poolName(c config, tree *entry) (string, error) {
 		keep = append(keep, s)
 	}
 	parts := []any{c.project, c.profile, system, arch, keep}
+	if c.worktree {
+		parts = append(parts, "worktree")
+	}
 	if c.swift {
 		swift, err := exec.LookPath("swift")
 		if err != nil {
@@ -195,35 +200,45 @@ func within(path, base string) bool {
 	rel, err := filepath.Rel(base, path)
 	return err == nil && (rel == "." || filepath.IsLocal(rel))
 }
-func poolPath(c config, tree *entry) (string, error) {
+func checkoutStorage() (string, string, error) {
 	root, err := poolRoot()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	data, err := git("rev-parse", "--show-toplevel").Output()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	repo, err := filepath.EvalSymlinks(strings.TrimSuffix(string(data), "\n"))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if within(canonical(root), canonical(repo)) || within(canonical(repo), canonical(root)) {
-		return "", errors.New("build storage and checkout must be separate")
+		return "", "", errors.New("build storage and checkout must be separate")
 	}
+	return root, repo, nil
+}
+
+func makeStorage(root string) error {
+	if err := os.MkdirAll(filepath.Dir(root), 0700); err != nil {
+		return err
+	}
+	if err := checkDir(filepath.Dir(root)); err != nil {
+		return err
+	}
+	return makeDir(root)
+}
+
+func poolPath(c config, tree *entry, root string) (string, error) {
 	name, err := poolName(c, tree)
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(root), 0700); err != nil {
+	if err := makeStorage(root); err != nil {
 		return "", err
 	}
-	for _, dir := range []string{filepath.Dir(root), root, filepath.Join(root, name)} {
-		if err := makeDir(dir); err != nil {
-			return "", err
-		}
-	}
-	return filepath.Join(root, name), nil
+	pool := filepath.Join(root, name)
+	return pool, makeDir(pool)
 }
 
 func tryLock(slot string, create bool) (*os.File, error) {
@@ -303,6 +318,7 @@ func readState(slot string) (*record, error) {
 		return nil, fmt.Errorf("invalid slot state at %s", path)
 	}
 	s.record.Clean = *s.Clean
+	s.record.savedAt = info.ModTime()
 	return &s.record, nil
 }
 
