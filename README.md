@@ -62,7 +62,7 @@ buildberth run --project editor --profile swift-debug --swift --keep .build \
 | `--subdir DIR` | Snapshot one committed Git directory by its exact path from the repository root. Run from the root of that snapshot. |
 | `--worktree` | Build the current working files selected by the Git index. Mutually exclusive with `--ref`. |
 | `--include FILE` | In worktree mode, add one non-ignored untracked file by its exact path relative to the repository root. Repeat for additional files. |
-| `--keep NAME` | Retain a top-level output directory after success. Repeat for additional directories. Never retain inputs, secrets or test results. |
+| `--keep PATH` | Retain an output directory after success. `PATH` is a top-level name such as `out`, or a slash-separated path such as `web/node_modules` whose parents are directories in the selected input. It must not overlap input files. Repeat for additional directories. Never retain inputs, secrets or test results. |
 | `--slots N` | Try up to N slots in this pool, from 1 through 32. Defaults to 1. Each additional slot starts with its own empty cache. |
 | `--wait SECONDS` | Wait up to 300 seconds by default. Use 0 to fail immediately when busy. |
 | `--timeout SECONDS` | Limit command execution. Defaults to 0, which disables the deadline. |
