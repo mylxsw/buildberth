@@ -77,7 +77,7 @@ buildberth run --project my-repo --profile web --subdir apps/web \
   --keep node_modules -- sh -ec 'npm ci && npm run build'
 ~~~
 
-- Supply one exact, repository-relative Git directory path, even when calling from inside the app. The command runs with that directory's contents at the slot root, so `--keep` names and Swift package files are relative to the selected directory.
+- Supply one exact, repository-relative Git directory path, even when calling from inside the app. The command runs with that directory's contents at the slot root, so `--keep` paths and Swift package files are relative to the selected directory.
 - Check that the snapshot contains the build's complete inputs, including manifests, lockfiles, build scripts and dependencies. If a build needs sibling files or uses parent-relative paths, select a common ancestor and run the build from the appropriate child, or omit `--subdir` for the full repository layout.
 - The default still checks the entire checkout for local changes. Combine `--subdir` with `--ref` to select an explicit commit. Use the full snapshot with `--worktree` to build local edits.
 - Different scopes have separate pools. Calls for the same scope can reuse a pool across Worktrees and commits. The JSON record includes `subdir` for scoped runs.

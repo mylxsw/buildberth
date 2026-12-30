@@ -513,3 +513,21 @@ func TestNestedKeepWorktree(t *testing.T) {
 	f.check(f.build("true", "--worktree", "--include", "extra/new", "--keep", "extra/cache"), 0)
 	f.check(f.build("true", "--worktree", "--include", "extra/new", "--keep", "extra/new"), 125)
 }
+
+func TestNestedKeepSubdir(t *testing.T) {
+	f := newFixture(t)
+	f.write("app/web/input", "one")
+	f.commit()
+	keep := []string{"--subdir", "app", "--keep", "web/cache"}
+	f.check(f.build(`mkdir -p web/cache; printf kept > web/cache/out; touch web/stray`, keep...), 0)
+	f.write("app/web/input", "two")
+	f.commit()
+	f.check(f.build(`test "$(cat web/input)" = two; test "$(cat web/cache/out)" = kept; test ! -e web/stray`, keep...), 0)
+
+	// Retention paths are relative to the selected directory, not the Git root.
+	f.check(f.build("exit 99", "--subdir", "app", "--keep", "app/web/cache"), 125)
+	f.check(f.build("exit 99", "--subdir", "app", "--keep", "web/input"), 125)
+
+	f.check(f.build(`exit 3`, keep...), 3)
+	f.check(f.build(`test ! -e web/cache`, keep...), 0)
+}
