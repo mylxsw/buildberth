@@ -50,7 +50,7 @@ buildberth run --project editor --profile swift-debug --swift --keep .build \
 ## How a run works
 
 1. **Pin the input.** By default, BuildBerth resolves clean HEAD before waiting for a slot. Use `--ref HEAD` to build committed HEAD from a dirty checkout, or `--ref <sha>` to select an exact commit. Use `--worktree` for local edits.
-2. **Lease a slot.** Project, profile, OS, architecture, retention list and any selected subdirectory identify a pool. Use distinct project names for unrelated code and change the profile whenever incompatible flags, dependencies or environments change. All callers should agree on the number of slots.
+2. **Lease a slot.** Project, profile, OS, architecture, retention list and any selected Git scope identify a pool. Use distinct project names for unrelated code and change the profile whenever incompatible flags, dependencies or environments change. All callers should agree on the number of slots.
 3. **Refresh the files.** BuildBerth copies the selected bytes and executable bits. Edited or missing slot inputs are repaired. Untracked outputs outside the retention list are removed at the next sync. The caller’s working tree remains untouched.
 4. **Run the command.** Arguments after `--` are passed directly. The working directory is the slot’s source root. The environment includes `BUILDBERTH_COMMIT`. Use relative paths and foreground commands.
 5. **Record the result.** Standard output belongs to the command. Standard error includes a start line and a final JSON record with the commit, slot, file counts, queue time, sync time, command time, total time and exit code. Capture it alongside the actual test output. File counts measure synchronization, not compiler cache hits.
@@ -60,6 +60,7 @@ buildberth run --project editor --profile swift-debug --swift --keep .build \
 | Option | Behavior |
 | --- | --- |
 | `--subdir DIR` | Snapshot one committed Git directory by its exact path from the repository root. Run from the root of that snapshot. |
+| `--path PATH` | Include a committed file or directory by its exact path from the repository root. Keep the repository layout. Repeat to select multiple paths. |
 | `--worktree` | Build the current working files selected by the Git index. Mutually exclusive with `--ref`. |
 | `--include FILE` | In worktree mode, add one non-ignored untracked file by its exact path relative to the repository root. Repeat for additional files. |
 | `--keep PATH` | Retain an output directory after success. `PATH` is a top-level name such as `out`, or a slash-separated path such as `web/node_modules` whose parents are directories in the selected input. It must not overlap input files. Repeat for additional directories. Never retain inputs, secrets or test results. |
@@ -81,6 +82,21 @@ buildberth run --project my-repo --profile web --subdir apps/web \
 - Check that the snapshot contains the build's complete inputs, including manifests, lockfiles, build scripts and dependencies. If a build needs sibling files or uses parent-relative paths, select a common ancestor and run the build from the appropriate child, or omit `--subdir` for the full repository layout.
 - The default still checks the entire checkout for local changes. Combine `--subdir` with `--ref` to select an explicit commit. Use the full snapshot with `--worktree` to build local edits.
 - Different scopes have separate pools. Calls for the same scope can reuse a pool across Worktrees and commits. The JSON record includes `subdir` for scoped runs.
+
+## Snapshot selected paths
+
+Use `--path` when inputs span several directories and the command expects the
+repository layout. For a Swift package with a root manifest and local packages:
+
+~~~sh
+buildberth run --project my-repo --profile swift-debug --swift --keep .build \
+  --path Package.swift --path Package.resolved --path Sources --path Packages \
+  -- swift build
+~~~
+
+- Include every required manifest, lockfile, source directory, resource, build script and test fixture for the command. Paths are literal and relative to the Git root. A selected directory includes its tracked descendants. Each path must match a tracked file or a directory with tracked files in the chosen commit.
+- The command runs from the snapshot root, with each file in its original relative location. The entire checkout must be clean unless you pass `--ref`. `--path` is mutually exclusive with `--worktree` and `--subdir`.
+- The selected paths identify a separate pool and appear in the JSON record. Reordering or repeating the same paths reuses the pool. Use the full snapshot for commands that need wider inputs.
 
 ## Build local edits
 
