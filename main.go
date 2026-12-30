@@ -1,4 +1,4 @@
-// BuildBerth runs a Git commit in a stable, exclusively leased build directory.
+// BuildBerth builds selected Git sources in a stable, exclusively leased directory.
 package main
 
 import (
@@ -25,13 +25,14 @@ const usage = `BuildBerth · persistent local build workspaces
   buildberth usage [--shared DIR]...
   buildberth prune [--days 30] [--project NAME] [--apply]
 
-Run from a clean Git checkout or choose a committed revision with --ref.
+Run from a clean Git checkout, select a commit with --ref, or opt into local edits with --worktree.
 Set BUILDBERTH_HOME to a private directory outside your checkouts.`
 
 type config struct {
 	project, profile, ref string
 	keep, command         []string
-	swift                 bool
+	include               []string
+	swift, worktree       bool
 	slots                 int
 	wait, timeout         float64
 }
@@ -126,6 +127,14 @@ func cli(args []string) (int, error) {
 		fs.StringVar(&c.project, "project", "", "shared project ID (required)")
 		fs.StringVar(&c.profile, "profile", "", "build configuration key (required)")
 		fs.StringVar(&c.ref, "ref", "", "commit to build, ignoring local edits (default clean HEAD)")
+		fs.BoolVar(&c.worktree, "worktree", false, "build current files selected by the Git index, including local edits")
+		fs.Func("include", "also build this non-ignored untracked file, relative to the Git root (repeatable)", func(path string) error {
+			if err := validateInputPath(path); err != nil {
+				return err
+			}
+			c.include = append(c.include, path)
+			return nil
+		})
 		fs.BoolVar(&c.swift, "swift", false, "include Swift, SDK and package identity")
 		fs.Func("keep", "retain a top-level output directory (repeatable)", func(s string) error {
 			if !valid(s) {
@@ -150,6 +159,12 @@ func cli(args []string) (int, error) {
 		if !valid(c.project) || !valid(c.profile) {
 			return 2, errors.New("supply simple names for --project and --profile")
 		}
+		if c.worktree && c.ref != "" {
+			return 2, errors.New("--worktree and --ref are mutually exclusive")
+		}
+		if !c.worktree && len(c.include) != 0 {
+			return 2, errors.New("--include requires --worktree")
+		}
 		if c.slots < 1 || c.slots > 32 || !(c.wait >= 0 && c.wait <= 1e9 && c.timeout >= 0 && c.timeout <= 1e9) {
 			return 2, errors.New("invalid slot count or duration")
 		}
@@ -163,11 +178,22 @@ func cli(args []string) (int, error) {
 func elapsed(start time.Time) float64 { return math.Round(time.Since(start).Seconds()*1000) / 1000 }
 func run(c config) (int, error) {
 	start := time.Now()
-	tree, commit, err := snapshot(c)
+	root, repo, err := checkoutStorage()
 	if err != nil {
 		return 125, err
 	}
-	pool, err := poolPath(c, tree)
+	tree, commit, captured, err := selectInput(c, root, repo)
+	if err != nil {
+		return 125, err
+	}
+	if captured != nil {
+		defer func() {
+			if captured != nil {
+				captured.Close()
+			}
+		}()
+	}
+	pool, err := poolPath(c, tree, root)
 	if err != nil {
 		return 125, err
 	}
@@ -192,11 +218,24 @@ func run(c config) (int, error) {
 		}
 	}
 	state := record{Format: 1, Project: c.project, Profile: c.profile, Slot: slotNumber(slot), Commit: commit, Wait: elapsed(queued)}
+	inputLabel := commit
+	if c.worktree {
+		state.Input = "worktree"
+		inputLabel += " + worktree"
+	}
 	var keep []string
+	var writeAfter time.Time
 	if previous != nil {
 		state.Previous = &previous.Commit
 		if previous.Clean {
 			keep = c.keep
+		}
+		if c.worktree && len(keep) != 0 {
+			if previous.savedAt.After(time.Now()) {
+				keep = nil
+			} else {
+				writeAfter = previous.savedAt.Truncate(time.Second).Add(time.Second)
+			}
 		}
 	}
 	// A crash at any point after this write makes the next run drop all outputs.
@@ -206,11 +245,15 @@ func run(c config) (int, error) {
 	if err := makeDir(src); err != nil {
 		return 125, err
 	}
-	if err := syncTree(src, tree, keep, &state); err != nil {
+	if err := syncTree(src, tree, keep, captured, writeAfter, &state); err != nil {
 		return 125, err
 	}
+	if captured != nil {
+		captured.Close()
+		captured = nil
+	}
 	state.Sync = elapsed(acquired)
-	fmt.Fprintf(os.Stderr, "buildberth: %s slot=%d written=%d unchanged=%d\n", commit, state.Slot, state.Written, state.Unchanged)
+	fmt.Fprintf(os.Stderr, "buildberth: %s slot=%d written=%d unchanged=%d\n", inputLabel, state.Slot, state.Written, state.Unchanged)
 	ready := time.Now()
 	code, err := execute(c, src, lock, commit)
 	state.Command = elapsed(ready)
@@ -234,11 +277,15 @@ func execute(c config, src string, lock *os.File, commit string) (int, error) {
 	cmd.Dir = src
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "GIT_") && !strings.HasPrefix(kv, "PWD=") && !strings.HasPrefix(kv, "BUILDBERTH_COMMIT=") {
+		if !strings.HasPrefix(kv, "GIT_") && !strings.HasPrefix(kv, "PWD=") &&
+			!strings.HasPrefix(kv, "BUILDBERTH_COMMIT=") && !strings.HasPrefix(kv, "BUILDBERTH_INPUT=") {
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}
 	cmd.Env = append(cmd.Env, "PWD="+src, "BUILDBERTH_COMMIT="+commit)
+	if c.worktree {
+		cmd.Env = append(cmd.Env, "BUILDBERTH_INPUT=worktree")
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.ExtraFiles = []*os.File{lock}
 	if err := cmd.Start(); err != nil {

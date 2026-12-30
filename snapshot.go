@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"golang.org/x/text/cases"
@@ -23,6 +24,8 @@ import (
 
 type entry struct {
 	oid      string
+	offset   int64
+	size     int64
 	mode     os.FileMode
 	children map[string]*entry
 	names    map[string]string
@@ -42,15 +45,14 @@ func snapshot(c config) (*entry, string, error) {
 			return nil, "", err
 		}
 		if len(changes) > 0 {
-			return nil, "", errors.New("dirty checkout: commit first or choose --ref HEAD to ignore edits")
+			return nil, "", errors.New("dirty checkout: use --worktree for local edits or --ref HEAD for committed input")
 		}
 		c.ref = "HEAD"
 	}
-	id, err := git("rev-parse", "--verify", "--end-of-options", c.ref+"^{commit}").Output()
+	commit, err := resolveCommit(c.ref)
 	if err != nil {
 		return nil, "", err
 	}
-	commit := strings.TrimSpace(string(id))
 	data, err := git("ls-tree", "--full-tree", "-rz", commit).Output()
 	if err != nil {
 		return nil, "", err
@@ -65,37 +67,85 @@ func snapshot(c config) (*entry, string, error) {
 		if !ok || len(fields) != 3 || fields[1] != "blob" || (fields[0] != "100644" && fields[0] != "100755") {
 			return nil, "", fmt.Errorf("unsupported Git entry (symlink or submodule): %q", path)
 		}
-		node := root
-		for _, name := range strings.Split(path, "/") {
-			key := canonical(name)
-			if !utf8.ValidString(name) || key == "" || key == "." || key == ".." || key == ".git" {
-				return nil, "", fmt.Errorf("unsupported Git path %q", path)
-			}
-			if node.children == nil {
-				node.children = make(map[string]*entry)
-				node.names = make(map[string]string)
-			}
-			if old := node.names[key]; old != "" && old != name {
-				return nil, "", fmt.Errorf("case or normalization collision at %q", path)
-			}
-			node.names[key] = name
-			if node.children[name] == nil {
-				node.children[name] = &entry{}
-			}
-			node = node.children[name]
-		}
-		node.oid = fields[2]
-		node.mode = 0644
+		e := &entry{oid: fields[2], mode: 0644}
 		if fields[0] == "100755" {
-			node.mode = 0755
+			e.mode = 0755
+		}
+		if err := root.add(path, e); err != nil {
+			return nil, "", err
 		}
 	}
-	for _, name := range c.keep {
+	return root, commit, root.checkKeep(c.keep, "committed")
+}
+
+func resolveCommit(ref string) (string, error) {
+	id, err := git("rev-parse", "--verify", "--end-of-options", ref+"^{commit}").Output()
+	return strings.TrimSpace(string(id)), err
+}
+
+func validateInputPath(path string) error {
+	if !utf8.ValidString(path) || !filepath.IsLocal(path) || filepath.Clean(path) != path {
+		return fmt.Errorf("unsupported Git path %q", path)
+	}
+	for _, name := range strings.Split(path, "/") {
+		key := canonical(name)
+		if key == "" || key == "." || key == ".." || key == ".git" {
+			return fmt.Errorf("unsupported Git path %q", path)
+		}
+	}
+	return nil
+}
+
+func (root *entry) add(path string, file *entry) error {
+	if err := validateInputPath(path); err != nil {
+		return err
+	}
+	node := root
+	names := strings.Split(path, "/")
+	for i, name := range names {
+		if node.oid != "" {
+			return fmt.Errorf("file and directory overlap at %q", path)
+		}
+		if node.children == nil {
+			node.children = make(map[string]*entry)
+			node.names = make(map[string]string)
+		}
+		key := canonical(name)
+		if old := node.names[key]; old != "" && old != name {
+			return fmt.Errorf("case or normalization collision at %q", path)
+		}
+		node.names[key] = name
+		if i == len(names)-1 {
+			if node.children[name] != nil {
+				return fmt.Errorf("duplicate or overlapping Git input %q", path)
+			}
+			node.children[name] = file
+			break
+		}
+		if node.children[name] == nil {
+			node.children[name] = &entry{}
+		}
+		node = node.children[name]
+	}
+	return nil
+}
+
+func (root *entry) checkKeep(keep []string, input string) error {
+	for _, name := range keep {
 		if root.names[canonical(name)] != "" {
-			return nil, "", fmt.Errorf("retained path %q overlaps committed input", name)
+			return fmt.Errorf("retained path %q overlaps %s input", name, input)
 		}
 	}
-	return root, commit, nil
+	return nil
+}
+
+func blobHash(size int64, useSHA256 bool) hash.Hash {
+	var h hash.Hash = sha1.New()
+	if useSHA256 {
+		h = sha256.New()
+	}
+	fmt.Fprintf(h, "blob %d%c", size, 0)
+	return h
 }
 
 // Match Git's blob digest, including its object header. An unchanged file
@@ -104,16 +154,12 @@ func (e *entry) matches(path string, info os.FileInfo) (bool, error) {
 	if info.Mode() != e.mode {
 		return false, nil
 	}
-	var h hash.Hash = sha1.New()
-	if len(e.oid) == 64 {
-		h = sha256.New()
-	}
+	h := blobHash(info.Size(), len(e.oid) == 64)
 	f, err := os.Open(path)
 	if err != nil {
 		return false, err
 	}
 	defer f.Close()
-	fmt.Fprintf(h, "blob %d%c", info.Size(), 0)
 	if _, err = io.Copy(h, f); err != nil {
 		return false, err
 	}
@@ -125,7 +171,7 @@ type blobs struct {
 	out *bufio.Reader
 }
 
-func (b blobs) write(path string, e *entry) error {
+func (b blobs) copy(w io.Writer, e *entry) error {
 	if _, err := fmt.Fprintln(b.in, e.oid); err != nil {
 		return err
 	}
@@ -141,12 +187,32 @@ func (b blobs) write(path string, e *entry) error {
 	if err != nil || size < 0 {
 		return errors.New("invalid Git blob size")
 	}
+	if _, err := io.CopyN(w, b.out, size); err != nil {
+		return err
+	}
+	if end, err := b.out.ReadByte(); err != nil || end != '\n' {
+		return errors.New("truncated Git blob")
+	}
+	return nil
+}
+
+type blobSource struct {
+	copy       func(io.Writer, *entry) error
+	writeAfter time.Time
+}
+
+func (source blobSource) write(path string, e *entry) error {
+	// Some build tools compare mtimes at whole-second precision. Wait only
+	// when changing a file while reusing outputs from this same second.
+	if delay := time.Until(source.writeAfter); delay > 0 {
+		time.Sleep(delay)
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".input-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	_, err = io.CopyN(tmp, b.out, size)
+	err = source.copy(tmp, e)
 	if err == nil {
 		err = tmp.Chmod(e.mode)
 	}
@@ -156,13 +222,20 @@ func (b blobs) write(path string, e *entry) error {
 	if err != nil {
 		return err
 	}
-	if end, err := b.out.ReadByte(); err != nil || end != '\n' {
-		return errors.New("truncated Git blob")
-	}
 	return os.Rename(tmp.Name(), path)
 }
 
-func syncTree(src string, root *entry, keep []string, state *record) error {
+func syncTree(src string, root *entry, keep []string, captured *os.File, writeAfter time.Time, state *record) error {
+	if captured != nil {
+		source := blobSource{
+			copy: func(w io.Writer, e *entry) error {
+				_, err := io.CopyN(w, io.NewSectionReader(captured, e.offset, e.size), e.size)
+				return err
+			},
+			writeAfter: writeAfter,
+		}
+		return source.syncDir(src, root, keep, state)
+	}
 	cmd := git("cat-file", "--batch")
 	in, err := cmd.StdinPipe()
 	if err != nil {
@@ -176,7 +249,8 @@ func syncTree(src string, root *entry, keep []string, state *record) error {
 		return err
 	}
 	b := blobs{in, bufio.NewReader(out)}
-	err = b.syncDir(src, root, keep, state)
+	source := blobSource{copy: b.copy}
+	err = source.syncDir(src, root, keep, state)
 	in.Close()
 	if err != nil {
 		out.Close()
@@ -189,7 +263,7 @@ func syncTree(src string, root *entry, keep []string, state *record) error {
 	return waitErr
 }
 
-func (b blobs) syncDir(dir string, node *entry, keep []string, s *record) error {
+func (source blobSource) syncDir(dir string, node *entry, keep []string, s *record) error {
 	items, err := os.ReadDir(dir)
 	if err != nil {
 		return err
@@ -215,7 +289,7 @@ func (b blobs) syncDir(dir string, node *entry, keep []string, s *record) error 
 			if err := makeDir(path); err != nil {
 				return err
 			}
-			if err := b.syncDir(path, e, nil, s); err != nil {
+			if err := source.syncDir(path, e, nil, s); err != nil {
 				return err
 			}
 			continue
@@ -232,7 +306,7 @@ func (b blobs) syncDir(dir string, node *entry, keep []string, s *record) error 
 		} else if !os.IsNotExist(err) {
 			return err
 		}
-		if err := b.write(path, e); err != nil {
+		if err := source.write(path, e); err != nil {
 			return err
 		}
 		s.Written++
