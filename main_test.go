@@ -223,11 +223,16 @@ func TestLeaseCancellationAndPrune(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	f.check(f.build("exit 42", "--wait", "0.05"), 125)
-	if got := f.check(f.cmd("usage"), 0); !strings.Contains(got, `"project":"sample"`) {
-		t.Fatal(got)
+	var report storageUsage
+	if got := f.check(f.cmd("usage"), 0); json.Unmarshal([]byte(got), &report) != nil ||
+		len(report.Slots) != 1 || report.Slots[0].Project != "sample" {
+		t.Fatalf("unexpected usage: %s", got)
 	}
 	if out := f.check(f.cmd("prune", "--days", "0", "--apply"), 0); out != "" {
 		t.Fatal("pruned a busy slot")
+	}
+	if out := f.check(f.cmd("prune", "--pool", report.Slots[0].Pool, "--apply"), 0); out != "" {
+		t.Fatal("pruned a busy slot by pool ID")
 	}
 	f.check(f.build("test ! -e .build", "--slots", "2", "--wait", "0"), 0)
 	if err := worker.Process.Signal(syscall.SIGTERM); err != nil {
@@ -330,6 +335,148 @@ func TestUsageAndProjectPrune(t *testing.T) {
 	f.check(f.build("test -f .build/other", "--project", "sample-other"), 0)
 }
 
+func TestPruneExactPool(t *testing.T) {
+	f := newFixture(t)
+	shared := filepath.Join(f.base, "native-cache")
+	if err := os.WriteFile(shared, []byte("shared downloads"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NATIVE_CACHE", shared)
+	old := strings.TrimSpace(f.check(f.build(`mkdir .build
+ln "$NATIVE_CACHE" .build/hard-link
+ln -s "$NATIVE_CACHE" .build/symlink
+pwd`), 0))
+	newKeep := []string{"--keep", "extra"}
+	current := strings.TrimSpace(f.check(f.build("mkdir extra; cp input extra/obj; pwd", newKeep...), 0))
+	f.check(f.build("mkdir .build; cp input .build/obj", "--project", "sample-other"), 0)
+	slot := filepath.Dir(old)
+	pool := filepath.Base(filepath.Dir(slot))
+	currentPool := filepath.Base(filepath.Dir(filepath.Dir(current)))
+	if pool == currentPool {
+		t.Fatal("new keep configuration used the old pool")
+	}
+
+	var report storageUsage
+	if err := json.Unmarshal([]byte(f.check(f.cmd("usage"), 0)), &report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Slots) != 3 {
+		t.Fatalf("unexpected slots: %+v", report.Slots)
+	}
+	for _, opts := range [][]string{
+		{"--pool", ""}, {"--pool", "sample"}, {"--pool", pool[:len(pool)-1]},
+		{"--pool", "../" + pool}, {"--pool", pool, "--pool", currentPool},
+		{"--project", "sample-other", "--pool", pool},
+	} {
+		f.check(f.cmd(append([]string{"prune", "--apply"}, opts...)...), 2)
+	}
+	f.check(f.cmd("prune", "--pool", "SAMPLE"+pool[len("sample"):], "--apply"), 125)
+	f.check(f.cmd("prune", "--pool", "absent-0123456789abcdef01234567", "--apply"), 125)
+	f.check(f.cmd("prune", "--pool", pool, "--days", "30", "--apply"), 0)
+	if out := f.check(f.cmd("prune", "--pool", pool, "--project", "sample"), 0); out != "would purge "+pool+" 1\n" {
+		t.Fatal(out)
+	}
+	lock, err := tryLock(slot, false)
+	if err != nil || lock == nil {
+		t.Fatalf("hold old slot lock: %v", err)
+	}
+	defer lock.Close()
+	f.check(f.cmd("prune", "--pool", pool, "--apply"), 0)
+	if _, err := os.Stat(filepath.Join(old, ".build", "hard-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	lockPath := filepath.Join(slot, "lock")
+	before, err := os.Stat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := f.check(f.cmd("prune", "--pool", pool, "--apply"), 0); out != "purged "+pool+" 1\n" {
+		t.Fatal(out)
+	}
+	if after, err := os.Stat(lockPath); err != nil || !os.SameFile(before, after) {
+		t.Fatalf("slot lock was replaced: %v", err)
+	}
+	for _, path := range []string{old, filepath.Join(slot, "state.json")} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed: %v", path, err)
+		}
+	}
+	if got, err := os.ReadFile(shared); err != nil || string(got) != "shared downloads" {
+		t.Fatalf("shared cache changed: %q, %v", got, err)
+	}
+	if out := f.check(f.cmd("prune", "--pool", pool, "--apply"), 0); out != "" {
+		t.Fatal(out)
+	}
+	f.check(f.build("test -f extra/obj", newKeep...), 0)
+	f.check(f.build("test -f .build/obj", "--project", "sample-other"), 0)
+	f.check(f.build("test ! -e .build"), 0)
+}
+
+func TestPruneExactPoolRejectsUnsafePaths(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		code int
+	}{
+		{"pool", 125}, {"slot", 125}, {"lock", 125}, {"state.json", 125}, {"src", 125},
+		{"missing-lock", 0}, {"missing-state", 0}, {"invalid-state", 125}, {"fifo-lock", 125},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			f := newFixture(t)
+			src := strings.TrimSpace(f.check(f.build("pwd"), 0))
+			slot := filepath.Dir(src)
+			pool := filepath.Dir(slot)
+			path := filepath.Join(slot, tc.path)
+			switch tc.path {
+			case "pool":
+				path = pool
+			case "slot":
+				path = slot
+			case "missing-lock", "fifo-lock":
+				path = filepath.Join(slot, "lock")
+			case "missing-state", "invalid-state":
+				path = filepath.Join(slot, "state.json")
+			}
+			moved := filepath.Join(f.base, "moved")
+			if err := os.Rename(path, moved); err != nil {
+				t.Fatal(err)
+			}
+			switch tc.path {
+			case "missing-lock", "missing-state":
+			case "invalid-state":
+				if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "fifo-lock":
+				if err := syscall.Mkfifo(path, 0600); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				if err := os.Symlink(moved, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if out := f.check(f.cmd("prune", "--pool", filepath.Base(pool), "--apply"), tc.code); out != "" {
+				t.Fatal(out)
+			}
+			input := filepath.Join(src, "input")
+			if within(input, path) {
+				rel, err := filepath.Rel(path, input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				input = filepath.Join(moved, rel)
+			}
+			if got, err := os.ReadFile(input); err != nil || string(got) != "one" {
+				t.Fatalf("workspace changed: %q, %v", got, err)
+			}
+		})
+	}
+}
+
 func TestFailedPruneInvalidatesSlot(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("requires directory permissions to be enforced")
@@ -338,7 +485,8 @@ func TestFailedPruneInvalidatesSlot(t *testing.T) {
 	src := strings.TrimSpace(f.check(f.build("mkdir .build; touch .build/obj; chmod 500 .build; pwd"), 0))
 	output := filepath.Join(src, ".build")
 	t.Cleanup(func() { _ = os.Chmod(output, 0700) })
-	f.check(f.cmd("prune", "--days", "0", "--apply"), 125)
+	pool := filepath.Base(filepath.Dir(filepath.Dir(src)))
+	f.check(f.cmd("prune", "--pool", pool, "--apply"), 125)
 	if state := f.state(); state.Clean {
 		t.Fatalf("partially pruned slot is still clean: %+v", state)
 	}

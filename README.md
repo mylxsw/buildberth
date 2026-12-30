@@ -133,6 +133,21 @@ buildberth prune --days 30 --project my-site --apply
 
 Preview cleanup before applying it. Omit `--project` to consider all projects. The age is based on the slot's last state write. Pruning skips locked slots and removes only the workspace and state record of an eligible slot, preserving lock files for reuse. Invalid slot state stops the scan and leaves that slot intact. Native caches are read-only inputs to `usage` and stay under their package manager's ownership. BuildBerth does not have reference information for those caches, so coordinate any native cache maintenance with the projects that share them and keep it off the build path.
 
+### Retire a pool after a configuration change
+
+Existing v1 pools work with the new selector as-is. Update the CLI to a version whose `--help` lists `prune --pool`. Once the new configuration has passed a build and a reuse check, and you no longer need the old pool for rollback, use the same `BUILDBERTH_HOME` as the builds. Record the pool IDs before and after the switch with `buildberth usage`. Confirm the old ID from `slots[].pool` and review the slot sizes. Two configurations can have the same project and profile.
+
+~~~sh
+old_pool='my-site-0123456789abcdef01234567' # Replace with the full old pool ID.
+buildberth prune --project my-site --pool "$old_pool"
+buildberth prune --project my-site --pool "$old_pool" --apply
+buildberth usage
+~~~
+
+`--pool` accepts one exact, case-sensitive ID. It defaults to `--days 0` so same-day slots can be retired. Supply `--days` to keep an age threshold. If supplied, `--project` must match the pool ID. The CLI checks each slot again during apply and reports locked slots as skipped. Retry after those builds finish if you still want to retire their cache.
+
+Cleanup proceeds slot by slot. If removal fails, fix the reported filesystem issue and preview again before applying. A partially removed slot is marked unclean so the next build drops retained outputs. Running the old configuration later will rebuild its workspace. The existing project and age cleanup commands are available on the old CLI as well, so check for `--pool` support before running this procedure.
+
 ## Recovery and boundaries
 
 - Command exit codes pass through. Setup or lease failures return 125, timeouts return 124, and interrupted commands return 128 plus the signal number. A missing final record means the run is incomplete.

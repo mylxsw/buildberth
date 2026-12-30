@@ -49,7 +49,7 @@ func reportUsage(paths []string, out io.Writer) error {
 	}
 	report := storageUsage{PoolRoot: root, Slots: []slotUsage{}, Shared: []sharedUsage{}}
 	links := make(map[fileID]struct{})
-	err = walkSlots(root, "", func(slot string) error {
+	err = walkSlots(root, "", "", func(slot string) error {
 		state, err := readState(slot)
 		if err != nil || state == nil {
 			return err
