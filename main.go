@@ -22,7 +22,8 @@ const usage = `BuildBerth · persistent local build workspaces
 
   buildberth run --project NAME --profile NAME [options] -- COMMAND [ARGS...]
   buildberth status
-  buildberth prune [--days 30] [--apply]
+  buildberth usage [--shared DIR]...
+  buildberth prune [--days 30] [--project NAME] [--apply]
 
 Run from a clean Git checkout or choose a committed revision with --ref.
 Set BUILDBERTH_HOME to a private directory outside your checkouts.`
@@ -62,12 +63,39 @@ func cli(args []string) (int, error) {
 	case "-h", "--help", "help":
 		fmt.Println(usage)
 		return 0, nil
+	case "usage":
+		var shared []string
+		fs.Func("shared", "include an absolute native cache directory in the report (repeatable)", func(path string) error {
+			if !filepath.IsAbs(path) {
+				return errors.New("expected an absolute directory")
+			}
+			shared = append(shared, path)
+			return nil
+		})
+		if err := fs.Parse(args[1:]); err != nil {
+			return 2, err
+		}
+		if fs.NArg() != 0 {
+			return 2, errors.New("invalid arguments")
+		}
+		if err := reportUsage(shared, os.Stdout); err != nil {
+			return 125, err
+		}
+		return 0, nil
 	case "status", "prune":
 		prune := args[0] == "prune"
-		var days int
+		days := 30
+		var project string
 		var apply bool
 		if prune {
 			fs.IntVar(&days, "days", 30, "minimum idle age in days")
+			fs.Func("project", "limit cleanup to this project", func(name string) error {
+				if !valid(name) {
+					return errors.New("expected a simple project name")
+				}
+				project = name
+				return nil
+			})
 			fs.BoolVar(&apply, "apply", false, "delete idle contents instead of previewing")
 		}
 		if err := fs.Parse(args[1:]); err != nil {
@@ -76,7 +104,21 @@ func cli(args []string) (int, error) {
 		if fs.NArg() != 0 || days < 0 || days > 100000 {
 			return 2, errors.New("invalid arguments")
 		}
-		if err := inspect(prune, days, apply); err != nil {
+		root, err := poolRoot()
+		if err != nil {
+			return 125, err
+		}
+		cutoff := time.Now().AddDate(0, 0, -days)
+		if err := walkSlots(root, project, func(slot string) error {
+			if prune {
+				return pruneSlot(slot, cutoff, apply)
+			}
+			state, err := readState(slot)
+			if err != nil || state == nil {
+				return err
+			}
+			return json.NewEncoder(os.Stdout).Encode(state)
+		}); err != nil {
 			return 125, err
 		}
 		return 0, nil

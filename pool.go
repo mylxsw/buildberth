@@ -267,6 +267,8 @@ func acquire(pool string, slots int, wait time.Duration) (string, *os.File, erro
 
 func slotNumber(slot string) int { n, _ := strconv.Atoi(filepath.Base(slot)); return n }
 
+var commitIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$`)
+
 func readState(slot string) (*record, error) {
 	path := filepath.Join(slot, "state.json")
 	info, err := os.Lstat(path)
@@ -280,17 +282,28 @@ func readState(slot string) (*record, error) {
 		return nil, errors.New("unsafe slot state")
 	}
 	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	var s record
+	// Keep the record's bool for writes, but require an explicit value on disk.
+	var s struct {
+		record
+		Clean *bool `json:"clean"`
+	}
 	if err := json.Unmarshal(data, &s); err != nil {
 		return nil, err
 	}
-	if s.Format != 1 || s.Slot != slotNumber(slot) || !valid(s.Project) || !valid(s.Profile) || !strings.HasPrefix(filepath.Base(filepath.Dir(slot)), s.Project+"-") {
-		return nil, errors.New("invalid slot state")
+	pool := filepath.Base(filepath.Dir(slot))
+	if s.Format != 1 || s.Slot != slotNumber(slot) || !valid(s.Project) || !valid(s.Profile) ||
+		len(pool) != len(s.Project)+25 || !strings.HasPrefix(pool, s.Project+"-") ||
+		!commitIDPattern.MatchString(s.Commit) || s.Clean == nil {
+		return nil, fmt.Errorf("invalid slot state at %s", path)
 	}
-	return &s, nil
+	s.record.Clean = *s.Clean
+	return &s.record, nil
 }
 
 func (s *record) save(slot string) error {
@@ -311,23 +324,24 @@ func (s *record) save(slot string) error {
 
 var poolPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,96}-[0-9a-f]{24}$`)
 
-func inspect(prune bool, days int, apply bool) error {
-	root, err := poolRoot()
-	if err != nil {
-		return err
-	}
+func walkSlots(root, project string, visit func(string) error) error {
 	if err := checkDir(root); os.IsNotExist(err) {
 		return nil
 	} else if err != nil {
+		return err
+	}
+	if err := checkDir(filepath.Dir(root)); err != nil {
 		return err
 	}
 	pools, err := os.ReadDir(root)
 	if err != nil {
 		return err
 	}
-	cutoff := time.Now().AddDate(0, 0, -days)
 	for _, p := range pools {
 		if !p.IsDir() || !poolPattern.MatchString(p.Name()) {
+			continue
+		}
+		if project != "" && p.Name()[:len(p.Name())-25] != project {
 			continue
 		}
 		pool := filepath.Join(root, p.Name())
@@ -340,26 +354,15 @@ func inspect(prune bool, days int, apply bool) error {
 		}
 		for _, s := range slots {
 			slot := filepath.Join(pool, s.Name())
-			if !s.IsDir() || slotNumber(slot) < 1 || slotNumber(slot) > 32 {
+			number := slotNumber(slot)
+			if !s.IsDir() || number < 1 || number > 32 || s.Name() != strconv.Itoa(number) {
 				continue
 			}
 			if err := checkDir(slot); err != nil {
 				return err
 			}
-			if prune {
-				if err := pruneSlot(slot, cutoff, apply); err != nil {
-					return err
-				}
-			} else {
-				state, err := readState(slot)
-				if err != nil {
-					return err
-				}
-				if state != nil {
-					if err := json.NewEncoder(os.Stdout).Encode(state); err != nil {
-						return err
-					}
-				}
+			if err := visit(slot); err != nil {
+				return err
 			}
 		}
 	}
@@ -386,9 +389,20 @@ func pruneSlot(slot string, cutoff time.Time, apply bool) error {
 	if info.ModTime().After(cutoff) {
 		return nil
 	}
+	src := filepath.Join(slot, "src")
+	if err := checkDir(src); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	action := "would purge"
 	if apply {
-		if err := os.RemoveAll(filepath.Join(slot, "src")); err != nil {
+		// An interrupted or partial removal must invalidate retained outputs.
+		if state.Clean {
+			state.Clean = false
+			if err := state.save(slot); err != nil {
+				return err
+			}
+		}
+		if err := os.RemoveAll(src); err != nil {
 			return err
 		}
 		if err := os.Remove(marker); err != nil {

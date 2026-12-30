@@ -65,17 +65,43 @@ buildberth run --project editor --profile swift-debug --swift --keep .build \
 | `--timeout SECONDS` | Limit command execution. Defaults to 0, which disables the deadline. |
 | `--swift` | Add the Swift path and version, root manifest and resolution file, SDK settings and selected build environment values to the key. |
 
+## Share dependency caches across projects
+
+Give each repository its own `--project` and keep dependency lockfiles in Git. Reuse the package manager's existing per-user dependency cache across projects on the same host. BuildBerth passes through the cache settings your tools already use. If you set a path explicitly, use a private absolute directory outside all checkouts and `pools-v1`. Let the package manager verify dependency identity and integrity.
+
+| Tool | Shared per-user cache | Project slot |
+| --- | --- | --- |
+| SwiftPM | SwiftPM's default shared dependency cache, or a common absolute `--cache-path` passed to `swift build` / `swift test`. | Use `--swift --keep .build`. Use distinct profiles for incompatible compiler flags, target settings or configurations. |
+| Flutter / Dart | Pub's default system cache, or the same absolute `PUB_CACHE`. | Keep app outputs and generated package configuration local to the slot. Use a profile keyed by Flutter/Dart SDK, target and mode if retaining incremental output. Run `flutter pub get` when dependencies change. |
+| npm | The directory printed by `npm config get cache`, or the same absolute `npm_config_cache`. | Keep `node_modules` and Vite outputs local to the slot. Run `npm ci` against the committed lockfile. If reusing local outputs, key the profile by Node version/ABI, package manager version, target and build settings. |
+
+For example, two npm projects can use the same download cache while each gets its own install tree and output:
+
+~~~sh
+# Run from each project's checkout with its own project name.
+npm_config_cache="$HOME/.npm" buildberth run \
+  --project my-site --profile npm-build -- sh -ec 'npm ci && npm run build'
+~~~
+
+For a cache-hit check, populate the native cache from one project and run an offline install of the same locked dependency from a second project with a fresh slot. Compare against an empty native cache under the same offline settings. Check the independent output paths and the tool's own hit evidence or offline result. Measure compiler reuse separately. When trying a toolchain upgrade, use a fresh output profile and compare with a clean build.
+
 ## Manage storage
 
-Use a private storage directory outside your repositories. The default is `~/.buildberth/pools-v1`. Set `BUILDBERTH_HOME` to an absolute path to change the parent directory. Existing v1 slots remain usable with matching inputs and settings.
+Use a private storage directory outside your repositories. The default is `~/.buildberth/pools-v1`. Set `BUILDBERTH_HOME` to an absolute path to change the parent directory. Existing v1 slots remain usable with matching inputs and settings. Keep the pool on a local filesystem and keep external mounts outside slot directories.
 
 ~~~sh
 buildberth status
-buildberth prune --days 30
-buildberth prune --days 30 --apply
+buildberth usage
+buildberth usage --shared "$(npm config get cache)"
+buildberth prune --days 30 --project my-site
+buildberth prune --days 30 --project my-site --apply
 ~~~
 
-Status prints the last record for each slot as JSON lines. A false `clean` value can mean a running, interrupted or failed job. Preview cleanup before applying it. Pruning skips locked slots and keeps the lock files intact.
+`status` prints the last record for each slot as JSON lines. A false `clean` value can mean a running, interrupted or failed job, or an interrupted cleanup.
+
+`usage` prints a JSON object with allocated bytes per recorded slot's `src` tree, per explicitly supplied native cache directory, and their totals. Repeat `--shared` for additional existing directories. Use disjoint paths outside the pool. The scan counts a hard-linked file in the first tree where it finds it, scanning slots before shared directories. Removing the first link can shift those bytes to another tree's subtotal while the file stays in place. The scan measures directory entries without following nested symlinks. The report excludes pool control files and unrecognized directories. It is a best-effort snapshot during writes. Filesystem features such as copy-on-write extents can make these figures differ from actual free space changes.
+
+Preview cleanup before applying it. Omit `--project` to consider all projects. The age is based on the slot's last state write. Pruning skips locked slots and removes only the workspace and state record of an eligible slot, preserving lock files for reuse. Invalid slot state stops the scan and leaves that slot intact. Native caches are read-only inputs to `usage` and stay under their package manager's ownership. BuildBerth does not have reference information for those caches, so coordinate any native cache maintenance with the projects that share them and keep it off the build path.
 
 ## Recovery and boundaries
 

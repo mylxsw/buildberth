@@ -219,6 +219,9 @@ func TestLeaseCancellationAndPrune(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	f.check(f.build("exit 42", "--wait", "0.05"), 125)
+	if got := f.check(f.cmd("usage"), 0); !strings.Contains(got, `"project":"sample"`) {
+		t.Fatal(got)
+	}
 	if out := f.check(f.cmd("prune", "--days", "0", "--apply"), 0); out != "" {
 		t.Fatal("pruned a busy slot")
 	}
@@ -242,6 +245,153 @@ func TestLeaseCancellationAndPrune(t *testing.T) {
 		t.Fatal(out)
 	}
 	f.check(f.build("true"), 0)
+}
+
+func TestUsageAndProjectPrune(t *testing.T) {
+	f := newFixture(t)
+	shared := filepath.Join(f.base, "native-cache")
+	if err := os.Mkdir(shared, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NATIVE_CACHE", shared)
+	f.check(f.build(`mkdir .build; cp input .build/obj; ln -s "$NATIVE_CACHE" .build/cache-link`), 0)
+	f.check(f.build(`test ! -e .build; mkdir .build; cp input .build/other`, "--project", "sample-other"), 0)
+	content := filepath.Join(shared, "content")
+	if err := os.WriteFile(content, []byte(strings.Repeat("cached content\n", 4096)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(content, filepath.Join(shared, "same-content")); err != nil {
+		t.Fatal(err)
+	}
+	dirInfo, err := os.Stat(shared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileInfo, err := os.Stat(content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantShared := (int64(dirInfo.Sys().(*syscall.Stat_t).Blocks) + int64(fileInfo.Sys().(*syscall.Stat_t).Blocks)) * 512
+	root, err := poolRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknown := filepath.Join(root, "sample-0123456789abcdef01234567", "1")
+	if err := os.MkdirAll(filepath.Join(unknown, "src"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(unknown, "src", "unmanaged")
+	if err := os.WriteFile(sentinel, []byte("outside any recorded slot"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unknown, "lock"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	report := func() storageUsage {
+		t.Helper()
+		var value storageUsage
+		if err := json.Unmarshal([]byte(f.check(f.cmd("usage", "--shared", shared), 0)), &value); err != nil {
+			t.Fatal(err)
+		}
+		if len(value.Shared) != 1 || value.SharedBytes != wantShared ||
+			value.Shared[0].AllocatedBytes != wantShared || value.AllocatedBytes != value.SlotBytes+wantShared {
+			t.Fatalf("unexpected shared usage: %+v", value)
+		}
+		return value
+	}
+	before := report()
+	if len(before.Slots) != 2 || before.SlotBytes <= 0 {
+		t.Fatalf("unexpected slot usage: %+v", before)
+	}
+	f.check(f.cmd("usage", "--shared", "."), 2)
+	f.check(f.cmd("usage", "--shared", shared, "--shared", shared), 125)
+	f.check(f.cmd("usage", "--shared", f.home), 125)
+	f.check(f.cmd("prune", "--days", "0", "--project", "", "--apply"), 2)
+	f.check(f.cmd("prune", "--days", "1", "--project", "sample", "--apply"), 0)
+	if out := f.check(f.cmd("prune", "--days", "0", "--project", "sample"), 0); !strings.HasPrefix(out, "would purge sample-") || strings.Contains(out, "sample-other") {
+		t.Fatal(out)
+	}
+	if again := report(); again.SlotBytes != before.SlotBytes {
+		t.Fatalf("preview changed slot usage: %+v", again)
+	}
+	f.check(f.cmd("prune", "--days", "0", "--project", "sample", "--apply"), 0)
+	after := report()
+	if len(after.Slots) != 1 || after.Slots[0].Project != "sample-other" || after.SlotBytes >= before.SlotBytes {
+		t.Fatalf("unexpected remaining slots: %+v", after)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatal(err)
+	}
+	f.check(f.build("test ! -e .build"), 0)
+	f.check(f.build("test -f .build/other", "--project", "sample-other"), 0)
+}
+
+func TestFailedPruneInvalidatesSlot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires directory permissions to be enforced")
+	}
+	f := newFixture(t)
+	src := strings.TrimSpace(f.check(f.build("mkdir .build; touch .build/obj; chmod 500 .build; pwd"), 0))
+	output := filepath.Join(src, ".build")
+	t.Cleanup(func() { _ = os.Chmod(output, 0700) })
+	f.check(f.cmd("prune", "--days", "0", "--apply"), 125)
+	if state := f.state(); state.Clean {
+		t.Fatalf("partially pruned slot is still clean: %+v", state)
+	}
+	if err := os.Chmod(output, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.check(f.build("test ! -e .build"), 0)
+}
+
+func TestPruneRequiresValidV1State(t *testing.T) {
+	f := newFixture(t)
+	src := strings.TrimSpace(f.check(f.build("pwd"), 0))
+	marker := filepath.Join(filepath.Dir(src), "state.json")
+	commit := f.state().Commit
+	const identity = `{"format":1,"project":"sample","profile":"debug","slot":1`
+	commitField := `,"commit":"` + commit + `"`
+	for _, tc := range []struct {
+		name, fields string
+	}{
+		{"identity only", ""},
+		{"missing commit", `,"clean":true`},
+		{"short commit", `,"commit":"` + strings.Repeat("a", 39) + `","clean":true`},
+		{"nonhex commit", `,"commit":"z` + commit[1:] + `","clean":true`},
+		{"missing clean", commitField},
+		{"null clean", commitField + `,"clean":null`},
+		{"string clean", commitField + `,"clean":"false"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sub := *f
+			sub.t = t
+			data := []byte(identity + tc.fields + "}")
+			if err := os.WriteFile(marker, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if out := sub.check(sub.cmd("prune", "--days", "0", "--project", "sample"), 125); out != "" {
+				t.Fatalf("invalid state appeared in preview: %q", out)
+			}
+			sub.check(sub.cmd("prune", "--days", "0", "--project", "sample", "--apply"), 125)
+			if got, err := os.ReadFile(marker); err != nil || !bytes.Equal(got, data) {
+				t.Fatalf("invalid state changed: %s, %v", got, err)
+			}
+			if got, err := os.ReadFile(filepath.Join(src, "input")); err != nil || string(got) != "one" {
+				t.Fatalf("workspace input changed: %s, %v", got, err)
+			}
+		})
+	}
+	// An interrupted v1 build has an explicit false value but no exit code.
+	sha256State := identity + `,"commit":"` + strings.Repeat("a", 64) + `","clean":false}`
+	if err := os.WriteFile(marker, []byte(sha256State), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.check(f.cmd("prune", "--days", "0", "--apply"), 0)
+	for _, path := range []string{src, marker} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed: %v", path, err)
+		}
+	}
 }
 
 func TestSwiftIdentity(t *testing.T) {
