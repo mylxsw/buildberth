@@ -344,6 +344,56 @@ func TestFailedPruneInvalidatesSlot(t *testing.T) {
 	f.check(f.build("test ! -e .build"), 0)
 }
 
+func TestPruneRequiresValidV1State(t *testing.T) {
+	f := newFixture(t)
+	src := strings.TrimSpace(f.check(f.build("pwd"), 0))
+	marker := filepath.Join(filepath.Dir(src), "state.json")
+	commit := f.state().Commit
+	const identity = `{"format":1,"project":"sample","profile":"debug","slot":1`
+	commitField := `,"commit":"` + commit + `"`
+	for _, tc := range []struct {
+		name, fields string
+	}{
+		{"identity only", ""},
+		{"missing commit", `,"clean":true`},
+		{"short commit", `,"commit":"` + strings.Repeat("a", 39) + `","clean":true`},
+		{"nonhex commit", `,"commit":"z` + commit[1:] + `","clean":true`},
+		{"missing clean", commitField},
+		{"null clean", commitField + `,"clean":null`},
+		{"string clean", commitField + `,"clean":"false"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sub := *f
+			sub.t = t
+			data := []byte(identity + tc.fields + "}")
+			if err := os.WriteFile(marker, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if out := sub.check(sub.cmd("prune", "--days", "0", "--project", "sample"), 125); out != "" {
+				t.Fatalf("invalid state appeared in preview: %q", out)
+			}
+			sub.check(sub.cmd("prune", "--days", "0", "--project", "sample", "--apply"), 125)
+			if got, err := os.ReadFile(marker); err != nil || !bytes.Equal(got, data) {
+				t.Fatalf("invalid state changed: %s, %v", got, err)
+			}
+			if got, err := os.ReadFile(filepath.Join(src, "input")); err != nil || string(got) != "one" {
+				t.Fatalf("workspace input changed: %s, %v", got, err)
+			}
+		})
+	}
+	// An interrupted v1 build has an explicit false value but no exit code.
+	sha256State := identity + `,"commit":"` + strings.Repeat("a", 64) + `","clean":false}`
+	if err := os.WriteFile(marker, []byte(sha256State), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.check(f.cmd("prune", "--days", "0", "--apply"), 0)
+	for _, path := range []string{src, marker} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed: %v", path, err)
+		}
+	}
+}
+
 func TestSwiftIdentity(t *testing.T) {
 	f := newFixture(t)
 	for _, name := range []string{"swift", "xcrun"} {

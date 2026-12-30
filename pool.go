@@ -267,6 +267,8 @@ func acquire(pool string, slots int, wait time.Duration) (string, *os.File, erro
 
 func slotNumber(slot string) int { n, _ := strconv.Atoi(filepath.Base(slot)); return n }
 
+var commitIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$`)
+
 func readState(slot string) (*record, error) {
 	path := filepath.Join(slot, "state.json")
 	info, err := os.Lstat(path)
@@ -286,16 +288,22 @@ func readState(slot string) (*record, error) {
 	if err != nil {
 		return nil, err
 	}
-	var s record
+	// Keep the record's bool for writes, but require an explicit value on disk.
+	var s struct {
+		record
+		Clean *bool `json:"clean"`
+	}
 	if err := json.Unmarshal(data, &s); err != nil {
 		return nil, err
 	}
 	pool := filepath.Base(filepath.Dir(slot))
 	if s.Format != 1 || s.Slot != slotNumber(slot) || !valid(s.Project) || !valid(s.Profile) ||
-		len(pool) != len(s.Project)+25 || !strings.HasPrefix(pool, s.Project+"-") {
-		return nil, errors.New("invalid slot state")
+		len(pool) != len(s.Project)+25 || !strings.HasPrefix(pool, s.Project+"-") ||
+		!commitIDPattern.MatchString(s.Commit) || s.Clean == nil {
+		return nil, fmt.Errorf("invalid slot state at %s", path)
 	}
-	return &s, nil
+	s.record.Clean = *s.Clean
+	return &s.record, nil
 }
 
 func (s *record) save(slot string) error {
