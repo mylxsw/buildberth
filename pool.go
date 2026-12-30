@@ -339,6 +339,13 @@ func (s *record) save(slot string) error {
 	if err != nil {
 		return err
 	}
+	if s.Clean && s.Input == "worktree" {
+		// Future syncs use this record's mtime as the previous build's
+		// completion time. Keep its second aligned with the wall clock.
+		if err := ensureMtime(f.Name(), time.Now().Truncate(time.Second)); err != nil {
+			return fmt.Errorf("save worktree completion timestamp: %w", err)
+		}
+	}
 	return os.Rename(f.Name(), filepath.Join(slot, "state.json"))
 }
 
