@@ -246,12 +246,20 @@ func poolPath(c config, tree *entry, root string) (string, error) {
 }
 
 func tryLock(slot string, create bool) (*os.File, error) {
-	flags := os.O_RDWR | syscall.O_NOFOLLOW
+	flags := os.O_RDWR | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
 	if create {
 		flags |= os.O_CREATE
 	}
 	f, err := os.OpenFile(filepath.Join(slot, "lock"), flags, 0600)
 	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		f.Close()
+		if err == nil {
+			err = fmt.Errorf("unsafe slot lock at %s", f.Name())
+		}
 		return nil, err
 	}
 	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
@@ -351,9 +359,18 @@ func (s *record) save(slot string) error {
 
 var poolPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,96}-[0-9a-f]{24}$`)
 
-func walkSlots(root, project string, visit func(string) error) error {
+// Call only on names that match poolPattern.
+func poolProject(name string) string { return name[:len(name)-25] }
+
+func walkSlots(root, project, selected string, visit func(string) error) error {
+	notFound := func() error {
+		if selected == "" {
+			return nil
+		}
+		return fmt.Errorf("pool %q not found under %s", selected, root)
+	}
 	if err := checkDir(root); os.IsNotExist(err) {
-		return nil
+		return notFound()
 	} else if err != nil {
 		return err
 	}
@@ -365,10 +382,13 @@ func walkSlots(root, project string, visit func(string) error) error {
 		return err
 	}
 	for _, p := range pools {
-		if !p.IsDir() || !poolPattern.MatchString(p.Name()) {
-			continue
-		}
-		if project != "" && p.Name()[:len(p.Name())-25] != project {
+		// Match the actual directory entry, even on a case-insensitive volume.
+		if selected != "" {
+			if p.Name() != selected {
+				continue
+			}
+		} else if !p.IsDir() || !poolPattern.MatchString(p.Name()) ||
+			(project != "" && poolProject(p.Name()) != project) {
 			continue
 		}
 		pool := filepath.Join(root, p.Name())
@@ -382,7 +402,7 @@ func walkSlots(root, project string, visit func(string) error) error {
 		for _, s := range slots {
 			slot := filepath.Join(pool, s.Name())
 			number := slotNumber(slot)
-			if !s.IsDir() || number < 1 || number > 32 || s.Name() != strconv.Itoa(number) {
+			if number < 1 || number > 32 || s.Name() != strconv.Itoa(number) || (selected == "" && !s.IsDir()) {
 				continue
 			}
 			if err := checkDir(slot); err != nil {
@@ -392,28 +412,42 @@ func walkSlots(root, project string, visit func(string) error) error {
 				return err
 			}
 		}
+		if selected != "" {
+			return nil
+		}
 	}
-	return nil
+	return notFound()
 }
-func pruneSlot(slot string, cutoff time.Time, apply bool) error {
-	lock, err := tryLock(slot, false)
-	if os.IsNotExist(err) {
+func pruneSlot(slot string, cutoff time.Time, apply, selected bool) error {
+	skip := func(reason string) error {
+		if selected {
+			fmt.Fprintf(os.Stderr, "buildberth: skipped %s %d: %s\n",
+				filepath.Base(filepath.Dir(slot)), slotNumber(slot), reason)
+		}
 		return nil
 	}
-	if err != nil || lock == nil {
-		return err
+	lock, err := tryLock(slot, false)
+	if os.IsNotExist(err) {
+		return skip("missing lock")
 	}
-	defer lock.Close()
-	state, err := readState(slot)
-	if err != nil || state == nil {
-		return err
-	}
-	marker := filepath.Join(slot, "state.json")
-	info, err := os.Stat(marker)
 	if err != nil {
 		return err
 	}
-	if info.ModTime().After(cutoff) {
+	if lock == nil {
+		return skip("slot is locked")
+	}
+	defer lock.Close()
+	state, err := readState(slot)
+	if err != nil {
+		return err
+	}
+	if state == nil {
+		if _, err := os.Lstat(filepath.Join(slot, "src")); os.IsNotExist(err) {
+			return nil
+		}
+		return skip("missing state")
+	}
+	if state.savedAt.After(cutoff) {
 		return nil
 	}
 	src := filepath.Join(slot, "src")
@@ -432,7 +466,7 @@ func pruneSlot(slot string, cutoff time.Time, apply bool) error {
 		if err := os.RemoveAll(src); err != nil {
 			return err
 		}
-		if err := os.Remove(marker); err != nil {
+		if err := os.Remove(filepath.Join(slot, "state.json")); err != nil {
 			return err
 		}
 		action = "purged"

@@ -24,6 +24,7 @@ const usage = `BuildBerth · persistent local build workspaces
   buildberth status
   buildberth usage [--shared DIR]...
   buildberth prune [--days 30] [--project NAME] [--apply]
+  buildberth prune --pool POOL_ID [--days 0] [--project NAME] [--apply]
 
 Run from a clean Git checkout, select a commit with --ref, or opt into local edits with --worktree.
 Set BUILDBERTH_HOME to a private directory outside your checkouts.`
@@ -92,7 +93,7 @@ func cli(args []string) (int, error) {
 	case "status", "prune":
 		prune := args[0] == "prune"
 		days := 30
-		var project string
+		var project, pool string
 		var apply bool
 		if prune {
 			fs.IntVar(&days, "days", 30, "minimum idle age in days")
@@ -103,6 +104,16 @@ func cli(args []string) (int, error) {
 				project = name
 				return nil
 			})
+			fs.Func("pool", "limit cleanup to one full pool ID from usage (defaults to --days 0)", func(name string) error {
+				if pool != "" {
+					return errors.New("--pool can only be supplied once")
+				}
+				if !poolPattern.MatchString(name) || !valid(poolProject(name)) {
+					return errors.New("--pool requires a full pool ID from buildberth usage")
+				}
+				pool = name
+				return nil
+			})
 			fs.BoolVar(&apply, "apply", false, "delete idle contents instead of previewing")
 		}
 		if err := fs.Parse(args[1:]); err != nil {
@@ -111,14 +122,24 @@ func cli(args []string) (int, error) {
 		if fs.NArg() != 0 || days < 0 || days > 100000 {
 			return 2, errors.New("invalid arguments")
 		}
+		if pool != "" {
+			if project != "" && project != poolProject(pool) {
+				return 2, errors.New("--pool does not belong to --project")
+			}
+			daysSet := false
+			fs.Visit(func(f *flag.Flag) { daysSet = daysSet || f.Name == "days" })
+			if !daysSet {
+				days = 0
+			}
+		}
 		root, err := poolRoot()
 		if err != nil {
 			return 125, err
 		}
 		cutoff := time.Now().AddDate(0, 0, -days)
-		if err := walkSlots(root, project, func(slot string) error {
+		if err := walkSlots(root, project, pool, func(slot string) error {
 			if prune {
-				return pruneSlot(slot, cutoff, apply)
+				return pruneSlot(slot, cutoff, apply, pool != "")
 			}
 			state, err := readState(slot)
 			if err != nil || state == nil {
