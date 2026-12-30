@@ -50,7 +50,7 @@ buildberth run --project editor --profile swift-debug --swift --keep .build \
 ## How a run works
 
 1. **Pin the input.** By default, BuildBerth resolves clean HEAD before waiting for a slot. Use `--ref HEAD` to build committed HEAD from a dirty checkout, or `--ref <sha>` to select an exact commit. Use `--worktree` for local edits.
-2. **Lease a slot.** Project, profile, OS, architecture and retention list identify a pool. Use distinct project names for unrelated code and change the profile whenever incompatible flags, dependencies or environments change. All callers should agree on the number of slots.
+2. **Lease a slot.** Project, profile, OS, architecture, retention list and any selected subdirectory identify a pool. Use distinct project names for unrelated code and change the profile whenever incompatible flags, dependencies or environments change. All callers should agree on the number of slots.
 3. **Refresh the files.** BuildBerth copies the selected bytes and executable bits. Edited or missing slot inputs are repaired. Untracked outputs outside the retention list are removed at the next sync. The caller’s working tree remains untouched.
 4. **Run the command.** Arguments after `--` are passed directly. The working directory is the slot’s source root. The environment includes `BUILDBERTH_COMMIT`. Use relative paths and foreground commands.
 5. **Record the result.** Standard output belongs to the command. Standard error includes a start line and a final JSON record with the commit, slot, file counts, queue time, sync time, command time, total time and exit code. Capture it alongside the actual test output. File counts measure synchronization, not compiler cache hits.
@@ -59,6 +59,7 @@ buildberth run --project editor --profile swift-debug --swift --keep .build \
 
 | Option | Behavior |
 | --- | --- |
+| `--subdir DIR` | Snapshot one committed Git directory by its exact path from the repository root. Run from the root of that snapshot. |
 | `--worktree` | Build the current working files selected by the Git index. Mutually exclusive with `--ref`. |
 | `--include FILE` | In worktree mode, add one non-ignored untracked file by its exact path relative to the repository root. Repeat for additional files. |
 | `--keep NAME` | Retain a top-level output directory after success. Repeat for additional directories. Never retain inputs, secrets or test results. |
@@ -66,6 +67,20 @@ buildberth run --project editor --profile swift-debug --swift --keep .build \
 | `--wait SECONDS` | Wait up to 300 seconds by default. Use 0 to fail immediately when busy. |
 | `--timeout SECONDS` | Limit command execution. Defaults to 0, which disables the deadline. |
 | `--swift` | Add the Swift path and version, root manifest and resolution file, SDK settings and selected build environment values to the key. |
+
+## Snapshot a subdirectory
+
+For a self-contained app in a larger repository, select its committed directory.
+
+~~~sh
+buildberth run --project my-repo --profile web --subdir apps/web \
+  --keep node_modules -- sh -ec 'npm ci && npm run build'
+~~~
+
+- Supply one exact, repository-relative Git directory path, even when calling from inside the app. The command runs with that directory's contents at the slot root, so `--keep` names and Swift package files are relative to the selected directory.
+- Check that the snapshot contains the build's complete inputs, including manifests, lockfiles, build scripts and dependencies. If a build needs sibling files or uses parent-relative paths, select a common ancestor and run the build from the appropriate child, or omit `--subdir` for the full repository layout.
+- The default still checks the entire checkout for local changes. Combine `--subdir` with `--ref` to select an explicit commit. Use the full snapshot with `--worktree` to build local edits.
+- Different scopes have separate pools. Calls for the same scope can reuse a pool across Worktrees and commits. The JSON record includes `subdir` for scoped runs.
 
 ## Build local edits
 
