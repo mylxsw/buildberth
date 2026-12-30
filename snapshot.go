@@ -244,7 +244,35 @@ func (source blobSource) write(path string, e *entry) error {
 	if err != nil {
 		return err
 	}
+	if !source.writeAfter.IsZero() {
+		if err := ensureMtime(tmp.Name(), source.writeAfter); err != nil {
+			return fmt.Errorf("sync timestamp for %q: %w", path, err)
+		}
+	}
 	return os.Rename(tmp.Name(), path)
+}
+
+// A filesystem can timestamp a write using a clock that lags time.Now().
+// Check the stored timestamp before publishing the file.
+func ensureMtime(path string, floor time.Time) error {
+	info, err := os.Stat(path)
+	if err != nil || !info.ModTime().Before(floor) {
+		return err
+	}
+	if time.Now().Before(floor) {
+		return fmt.Errorf("clock moved back before %s", floor)
+	}
+	if err := os.Chtimes(path, floor, floor); err != nil {
+		return err
+	}
+	info, err = os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.ModTime().Before(floor) {
+		return fmt.Errorf("filesystem recorded %s, need %s or later", info.ModTime(), floor)
+	}
+	return nil
 }
 
 func syncTree(src string, root *entry, keep []string, captured *os.File, writeAfter time.Time, state *record) error {
