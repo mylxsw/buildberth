@@ -20,23 +20,24 @@ import (
 )
 
 type record struct {
-	Format    int     `json:"format"`
-	Project   string  `json:"project"`
-	Profile   string  `json:"profile"`
-	Slot      int     `json:"slot"`
-	Commit    string  `json:"commit"`
-	Input     string  `json:"input,omitempty"`
-	Subdir    string  `json:"subdir,omitempty"`
-	Previous  *string `json:"previous"`
-	Clean     bool    `json:"clean"`
-	Written   int     `json:"written"`
-	Unchanged int     `json:"unchanged"`
-	Removed   int     `json:"removed"`
-	Wait      float64 `json:"wait_s"`
-	Sync      float64 `json:"sync_s"`
-	Command   float64 `json:"command_s"`
-	Total     float64 `json:"total_s"`
-	Exit      *int    `json:"exit_code,omitempty"`
+	Format    int      `json:"format"`
+	Project   string   `json:"project"`
+	Profile   string   `json:"profile"`
+	Slot      int      `json:"slot"`
+	Commit    string   `json:"commit"`
+	Input     string   `json:"input,omitempty"`
+	Subdir    string   `json:"subdir,omitempty"`
+	Paths     []string `json:"paths,omitempty"`
+	Previous  *string  `json:"previous"`
+	Clean     bool     `json:"clean"`
+	Written   int      `json:"written"`
+	Unchanged int      `json:"unchanged"`
+	Removed   int      `json:"removed"`
+	Wait      float64  `json:"wait_s"`
+	Sync      float64  `json:"sync_s"`
+	Command   float64  `json:"command_s"`
+	Total     float64  `json:"total_s"`
+	Exit      *int     `json:"exit_code,omitempty"`
 	savedAt   time.Time
 }
 
@@ -101,6 +102,13 @@ func poolName(c config, tree *entry) (string, error) {
 	}
 	if c.subdir != "" {
 		parts = append(parts, []any{"subdir", c.subdir})
+	}
+	if len(c.paths) != 0 {
+		scope := []any{"paths"}
+		for _, path := range c.paths {
+			scope = append(scope, path)
+		}
+		parts = append(parts, scope)
 	}
 	if c.swift {
 		swift, err := exec.LookPath("swift")

@@ -32,6 +32,7 @@ Set BUILDBERTH_HOME to a private directory outside your checkouts.`
 type config struct {
 	project, profile, ref string
 	subdir                string
+	paths                 []string
 	keep, command         []string
 	include               []string
 	swift, worktree       bool
@@ -164,6 +165,13 @@ func cli(args []string) (int, error) {
 			c.subdir = path
 			return nil
 		})
+		fs.Func("path", "select a committed file or directory and preserve its repo-relative path (repeatable)", func(path string) error {
+			if err := validateInputPath(path); err != nil {
+				return fmt.Errorf("--path: %w", err)
+			}
+			c.paths = append(c.paths, path)
+			return nil
+		})
 		fs.BoolVar(&c.worktree, "worktree", false, "build current files selected by the Git index, including local edits")
 		fs.Func("include", "also build this non-ignored untracked file, relative to the Git root (repeatable)", func(path string) error {
 			if err := validateInputPath(path); err != nil {
@@ -202,6 +210,11 @@ func cli(args []string) (int, error) {
 		if c.worktree && c.subdir != "" {
 			return 2, errors.New("--subdir requires committed input and cannot be used with --worktree")
 		}
+		if len(c.paths) != 0 && (c.worktree || c.subdir != "") {
+			return 2, errors.New("--path requires committed input and cannot be used with --subdir or --worktree")
+		}
+		slices.Sort(c.paths)
+		c.paths = slices.Compact(c.paths)
 		if !c.worktree && len(c.include) != 0 {
 			return 2, errors.New("--include requires --worktree")
 		}
@@ -259,7 +272,7 @@ func run(c config) (int, error) {
 	}
 	state := record{
 		Format: 1, Project: c.project, Profile: c.profile, Slot: slotNumber(slot),
-		Commit: commit, Subdir: c.subdir, Wait: elapsed(queued),
+		Commit: commit, Subdir: c.subdir, Paths: c.paths, Wait: elapsed(queued),
 	}
 	inputLabel := commit
 	if c.worktree {

@@ -60,11 +60,19 @@ func snapshot(c config) (*entry, string, error) {
 			return nil, "", err
 		}
 	}
-	data, err := git("ls-tree", "--full-tree", "-rz", tree).Output()
+	args := []string{"--literal-pathspecs", "ls-tree", "--full-tree", "-rz", tree}
+	if len(c.paths) != 0 {
+		args = append(append(args, "--"), c.paths...)
+	}
+	data, err := git(args...).Output()
 	if err != nil {
 		return nil, "", err
 	}
 	root := &entry{}
+	missing := make(map[string]bool, len(c.paths))
+	for _, path := range c.paths {
+		missing[path] = true
+	}
 	for _, line := range bytes.Split(data, []byte{0}) {
 		if len(line) == 0 {
 			continue
@@ -80,6 +88,14 @@ func snapshot(c config) (*entry, string, error) {
 		}
 		if err := root.add(path, e); err != nil {
 			return nil, "", err
+		}
+		for selected := path; len(missing) != 0 && selected != "."; selected = filepath.Dir(selected) {
+			delete(missing, selected)
+		}
+	}
+	for _, path := range c.paths {
+		if missing[path] {
+			return nil, "", fmt.Errorf("--path %q has no tracked files in commit %s", path, commit)
 		}
 	}
 	return root, commit, root.checkKeep(c.keep, "committed")
