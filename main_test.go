@@ -55,7 +55,11 @@ func newFixture(t *testing.T) *fixture {
 }
 func (f *fixture) write(name, content string) {
 	f.t.Helper()
-	if err := os.WriteFile(filepath.Join(f.repo, name), []byte(content), 0644); err != nil {
+	path := filepath.Join(f.repo, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -419,4 +423,111 @@ func TestV1PoolKey(t *testing.T) {
 	if canonical("café") != canonical("CAFE\u0301") {
 		t.Fatal("ambiguous path")
 	}
+}
+
+func TestNestedKeep(t *testing.T) {
+	f := newFixture(t)
+	f.write("web/app/input", "one")
+	f.commit()
+	keep := []string{"--keep", "web/app/cache"}
+	f.check(f.build(`mkdir -p web/app/cache web/app/other; printf kept > web/app/cache/out; touch web/stray`, keep...), 0)
+
+	clone := filepath.Join(f.base, "clone")
+	f.git("clone", "-q", "--no-local", ".", clone)
+	original := f.repo
+	f.repo = clone
+	f.write("web/app/input", "two")
+	f.commit()
+	// Only the retained directory survives next to the refreshed inputs.
+	f.check(f.build(`test "$(cat web/app/input)" = two; test "$(cat web/app/cache/out)" = kept
+test ! -e web/app/other; test ! -e web/stray`, keep...), 0)
+
+	// A failed job invalidates the nested directory for the next one.
+	f.check(f.build(`exit 3`, keep...), 3)
+	f.check(f.build(`test ! -e web/app/cache`, keep...), 0)
+
+	// Links left in place of the retained directory or one of its parents are
+	// dropped without following them.
+	outside := filepath.Join(f.base, "outside")
+	for _, name := range []string{"app/cache/precious", "cache/precious", "precious"} {
+		path := filepath.Join(outside, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("safe"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("OUTSIDE", outside)
+	for _, script := range []string{
+		`mkdir -p web/app; ln -s "$OUTSIDE" web/app/cache`,
+		`rm -rf web/app; ln -s "$OUTSIDE" web/app`,
+		`rm -rf web; ln -s "$OUTSIDE" web`,
+	} {
+		f.check(f.build(script, keep...), 0)
+		f.check(f.build(`test ! -L web; test ! -L web/app; test ! -L web/app/cache; test ! -e web/app/cache/precious`, keep...), 0)
+	}
+	for _, name := range []string{"app/cache/precious", "cache/precious", "precious"} {
+		if data, err := os.ReadFile(filepath.Join(outside, name)); err != nil || string(data) != "safe" {
+			t.Fatalf("link target %s changed: %q %v", name, data, err)
+		}
+	}
+
+	f.repo = original
+	f.check(f.build(`test "$(cat web/app/input)" = one`, keep...), 0)
+}
+
+func TestKeepBoundaries(t *testing.T) {
+	f := newFixture(t)
+	f.write("web/input", "one")
+	f.commit()
+	for _, tc := range []struct {
+		keep string
+		code int
+	}{
+		{"web", 125}, {"web/input", 125}, {"web/input/cache", 125}, {"input/cache", 125},
+		{"web/INPUT", 125}, {"WEB/cache", 125}, {"missing/cache", 125},
+		{"web/missing/cache", 125}, {"web/../cache", 2}, {"../cache", 2}, {"/tmp/cache", 2},
+		{"web/cache/", 2}, {"web//cache", 2}, {"./cache", 2}, {"web/.git", 2}, {"web/.GIT/x", 2},
+		{`web\cache`, 2}, {"", 2},
+		{"web/cache", 0}, {"web/.next", 0},
+	} {
+		f.check(f.build("true", "--keep", tc.keep), tc.code)
+	}
+}
+
+func TestNestedKeepWorktree(t *testing.T) {
+	f := newFixture(t)
+	f.write("web/input", "one")
+	f.commit()
+	keep := []string{"--worktree", "--keep", "web/cache"}
+	f.check(f.build(`mkdir -p web/cache; printf kept > web/cache/out`, keep...), 0)
+
+	// Uncommitted edits reach the slot next to the retained directory.
+	f.write("web/input", "edited")
+	f.check(f.build(`test "$(cat web/input)" = edited; test "$(cat web/cache/out)" = kept`, keep...), 0)
+
+	// Parents and overlaps are judged against the selected files.
+	f.write("extra/new", "untracked")
+	f.check(f.build("true", "--worktree", "--keep", "extra/cache"), 125)
+	f.check(f.build("true", "--worktree", "--include", "extra/new", "--keep", "extra/cache"), 0)
+	f.check(f.build("true", "--worktree", "--include", "extra/new", "--keep", "extra/new"), 125)
+}
+
+func TestNestedKeepSubdir(t *testing.T) {
+	f := newFixture(t)
+	f.write("app/web/input", "one")
+	f.commit()
+	keep := []string{"--subdir", "app", "--keep", "web/cache"}
+	f.check(f.build(`mkdir -p web/cache; printf kept > web/cache/out; touch web/stray`, keep...), 0)
+	f.write("app/web/input", "two")
+	f.commit()
+	f.check(f.build(`test "$(cat web/input)" = two; test "$(cat web/cache/out)" = kept; test ! -e web/stray`, keep...), 0)
+
+	// Retention paths are relative to the selected directory, not the Git root.
+	f.check(f.build("exit 99", "--subdir", "app", "--keep", "app/web/cache"), 125)
+	f.check(f.build("exit 99", "--subdir", "app", "--keep", "web/input"), 125)
+
+	f.check(f.build(`exit 3`, keep...), 3)
+	f.check(f.build(`test ! -e web/cache`, keep...), 0)
 }
