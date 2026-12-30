@@ -53,7 +53,14 @@ func snapshot(c config) (*entry, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	data, err := git("ls-tree", "--full-tree", "-rz", commit).Output()
+	tree := commit
+	if c.subdir != "" {
+		tree, err = resolveSubdir(commit, c.subdir)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	data, err := git("ls-tree", "--full-tree", "-rz", tree).Output()
 	if err != nil {
 		return nil, "", err
 	}
@@ -76,6 +83,21 @@ func snapshot(c config) (*entry, string, error) {
 		}
 	}
 	return root, commit, root.checkKeep(c.keep, "committed")
+}
+
+// Select the directory by Git mode so a symlink or gitlink cannot select
+// another tree. Listing the tree object makes all file paths scope-relative.
+func resolveSubdir(commit, path string) (string, error) {
+	data, err := git("--literal-pathspecs", "ls-tree", "--full-tree", "-z", commit, "--", path).Output()
+	if err != nil {
+		return "", fmt.Errorf("resolve --subdir %q: %w", path, err)
+	}
+	header, name, ok := strings.Cut(string(data), "\t")
+	fields := strings.Fields(header)
+	if !ok || name != path+"\x00" || len(fields) != 3 || fields[0] != "040000" || fields[1] != "tree" {
+		return "", fmt.Errorf("--subdir %q is not a Git directory in commit %s", path, commit)
+	}
+	return fields[2], nil
 }
 
 func resolveCommit(ref string) (string, error) {

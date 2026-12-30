@@ -30,6 +30,7 @@ Set BUILDBERTH_HOME to a private directory outside your checkouts.`
 
 type config struct {
 	project, profile, ref string
+	subdir                string
 	keep, command         []string
 	include               []string
 	swift, worktree       bool
@@ -127,6 +128,16 @@ func cli(args []string) (int, error) {
 		fs.StringVar(&c.project, "project", "", "shared project ID (required)")
 		fs.StringVar(&c.profile, "profile", "", "build configuration key (required)")
 		fs.StringVar(&c.ref, "ref", "", "commit to build, ignoring local edits (default clean HEAD)")
+		fs.Func("subdir", "build one committed directory, relative to the Git root", func(path string) error {
+			if c.subdir != "" {
+				return errors.New("--subdir can only be supplied once")
+			}
+			if err := validateInputPath(path); err != nil {
+				return fmt.Errorf("--subdir: %w", err)
+			}
+			c.subdir = path
+			return nil
+		})
 		fs.BoolVar(&c.worktree, "worktree", false, "build current files selected by the Git index, including local edits")
 		fs.Func("include", "also build this non-ignored untracked file, relative to the Git root (repeatable)", func(path string) error {
 			if err := validateInputPath(path); err != nil {
@@ -161,6 +172,9 @@ func cli(args []string) (int, error) {
 		}
 		if c.worktree && c.ref != "" {
 			return 2, errors.New("--worktree and --ref are mutually exclusive")
+		}
+		if c.worktree && c.subdir != "" {
+			return 2, errors.New("--subdir requires committed input and cannot be used with --worktree")
 		}
 		if !c.worktree && len(c.include) != 0 {
 			return 2, errors.New("--include requires --worktree")
@@ -217,7 +231,10 @@ func run(c config) (int, error) {
 			return 125, err
 		}
 	}
-	state := record{Format: 1, Project: c.project, Profile: c.profile, Slot: slotNumber(slot), Commit: commit, Wait: elapsed(queued)}
+	state := record{
+		Format: 1, Project: c.project, Profile: c.profile, Slot: slotNumber(slot),
+		Commit: commit, Subdir: c.subdir, Wait: elapsed(queued),
+	}
 	inputLabel := commit
 	if c.worktree {
 		state.Input = "worktree"

@@ -26,6 +26,7 @@ type record struct {
 	Slot      int     `json:"slot"`
 	Commit    string  `json:"commit"`
 	Input     string  `json:"input,omitempty"`
+	Subdir    string  `json:"subdir,omitempty"`
 	Previous  *string `json:"previous"`
 	Clean     bool    `json:"clean"`
 	Written   int     `json:"written"`
@@ -97,6 +98,9 @@ func poolName(c config, tree *entry) (string, error) {
 	parts := []any{c.project, c.profile, system, arch, keep}
 	if c.worktree {
 		parts = append(parts, "worktree")
+	}
+	if c.subdir != "" {
+		parts = append(parts, []any{"subdir", c.subdir})
 	}
 	if c.swift {
 		swift, err := exec.LookPath("swift")
