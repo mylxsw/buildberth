@@ -152,11 +152,29 @@ func (root *entry) add(path string, file *entry) error {
 	return nil
 }
 
+// checkKeep rejects a retained path that touches selected input. Every parent
+// of a nested path must be an input directory, spelled exactly, so that sync
+// creates it and checks it before reaching the retained directory.
 func (root *entry) checkKeep(keep []string, input string) error {
-	for _, name := range keep {
-		if root.names[canonical(name)] != "" {
-			return fmt.Errorf("retained path %q overlaps %s input", name, input)
+next:
+	for _, path := range keep {
+		parts := strings.Split(path, "/")
+		node := root
+		for i, part := range parts {
+			last := i == len(parts)-1
+			name := node.names[canonical(part)]
+			if name == "" {
+				if last {
+					continue next
+				}
+				return fmt.Errorf("retained path %q needs parent directories in the %s input", path, input)
+			}
+			node = node.children[name]
+			if last || name != part || node.oid != "" {
+				break
+			}
 		}
+		return fmt.Errorf("retained path %q overlaps %s input", path, input)
 	}
 	return nil
 }
@@ -311,7 +329,13 @@ func (source blobSource) syncDir(dir string, node *entry, keep []string, s *reco
 			if err := makeDir(path); err != nil {
 				return err
 			}
-			if err := source.syncDir(path, e, nil, s); err != nil {
+			var nested []string
+			for _, kept := range keep {
+				if rest, ok := strings.CutPrefix(kept, name+"/"); ok {
+					nested = append(nested, rest)
+				}
+			}
+			if err := source.syncDir(path, e, nested, s); err != nil {
 				return err
 			}
 			continue

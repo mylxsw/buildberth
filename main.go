@@ -43,6 +43,11 @@ var label = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,96}$`)
 func valid(s string) bool {
 	return label.MatchString(s) && s != "." && s != ".." && !strings.EqualFold(s, ".git")
 }
+
+// A retained path is relative and slash-separated, with a plain name per segment.
+func validKeep(path string) bool {
+	return !slices.ContainsFunc(strings.Split(path, "/"), func(part string) bool { return !valid(part) })
+}
 func main() {
 	code, err := cli(os.Args[1:])
 	if errors.Is(err, flag.ErrHelp) {
@@ -147,9 +152,9 @@ func cli(args []string) (int, error) {
 			return nil
 		})
 		fs.BoolVar(&c.swift, "swift", false, "include Swift, SDK and package identity")
-		fs.Func("keep", "retain a top-level output directory (repeatable)", func(s string) error {
-			if !valid(s) {
-				return errors.New("expected a directory name, not a path")
+		fs.Func("keep", "retain an output directory, by name or committed-parent path (repeatable)", func(s string) error {
+			if !validKeep(s) {
+				return errors.New("expected a directory name or a relative path of plain names")
 			}
 			c.keep = append(c.keep, s)
 			return nil
