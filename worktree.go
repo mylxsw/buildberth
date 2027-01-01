@@ -18,7 +18,7 @@ type worktreePath struct {
 
 func selectInput(c config, storage, repo string) (*entry, string, *os.File, error) {
 	if !c.worktree {
-		tree, commit, err := snapshot(c)
+		tree, commit, err := snapshot(c, repo)
 		return tree, commit, nil, err
 	}
 	commit, err := resolveCommit("HEAD")
@@ -77,7 +77,7 @@ func worktreePaths(repo string, includes []string) ([]worktreePath, error) {
 			return nil, fmt.Errorf("unmerged index path %q; resolve it before using --worktree", path)
 		}
 		if fields[0] == "S" {
-			return nil, fmt.Errorf("skip-worktree path %q; use a full checkout or --ref HEAD", path)
+			return nil, fmt.Errorf("skip-worktree path %q. Use a full checkout with skip-worktree flags cleared, or --ref HEAD for committed input", path)
 		}
 		if fields[1] != "100644" && fields[1] != "100755" {
 			return nil, fmt.Errorf("unsupported Git entry (symlink or submodule): %q", path)

@@ -55,6 +55,12 @@ buildberth run --project editor --profile swift-debug --swift --keep .build \
 4. **Run the command.** Arguments after `--` are passed directly. The working directory is the slot’s source root. The environment includes `BUILDBERTH_COMMIT`. Use relative paths and foreground commands.
 5. **Record the result.** Standard output belongs to the command. Standard error includes a start line and a final JSON record with the commit, slot, file counts, queue time, sync time, command time, total time and exit code. Capture it alongside the actual test output. File counts measure synchronization, not compiler cache hits.
 
+### Git index flags and sparse checkouts
+
+- The default build checks the entire checkout, including when you use `--path` or `--subdir`. Git can hide changes to files marked `assume-unchanged` or `skip-worktree`, so BuildBerth requires you to clear those flags before relying on the default clean check.
+- A sparse checkout can build committed input by default when its skipped paths are absent and excluded by the sparse rules. This check requires Git with `git sparse-checkout check-rules` support. Use `--ref HEAD` to explicitly build committed input, including with older Git. The commit and the snapshot options determine which files are included.
+- To expose a hidden edit, run `git update-index --no-assume-unchanged -- <path>` or `git update-index --no-skip-worktree -- <path>` from the repository root, using the flag named in the error. Then check `git status`. Use `--worktree` for local edits in a full checkout with skip-worktree flags cleared, or run the build directly in the checkout.
+
 ### Options
 
 | Option | Behavior |
