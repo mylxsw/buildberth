@@ -49,22 +49,9 @@ func reportUsage(paths []string, out io.Writer) error {
 	}
 	report := storageUsage{PoolRoot: root, Slots: []slotUsage{}, Shared: []sharedUsage{}}
 	links := make(map[fileID]struct{})
-	err = walkSlots(root, "", "", func(slot string) error {
-		state, err := readState(slot)
-		if err != nil || state == nil {
-			return err
-		}
-		src := filepath.Join(slot, "src")
-		size, err := allocatedBytes(src, links)
-		if err != nil {
-			return err
-		}
-		report.SlotBytes += size
-		report.Slots = append(report.Slots, slotUsage{
-			Project: state.Project, Profile: state.Profile,
-			Pool: filepath.Base(filepath.Dir(slot)), Slot: state.Slot, AllocatedBytes: size,
-		})
-		return nil
+	err = scanSlotUsage(root, "", links, func(slot slotUsage, _ *record) {
+		report.SlotBytes += slot.AllocatedBytes
+		report.Slots = append(report.Slots, slot)
 	})
 	if err != nil {
 		return err
@@ -79,6 +66,24 @@ func reportUsage(paths []string, out io.Writer) error {
 	}
 	report.AllocatedBytes = report.SlotBytes + report.SharedBytes
 	return json.NewEncoder(out).Encode(report)
+}
+
+func scanSlotUsage(root, project string, links map[fileID]struct{}, visit func(slotUsage, *record)) error {
+	return walkSlots(root, project, "", func(slot string) error {
+		state, err := readState(slot)
+		if err != nil || state == nil {
+			return err
+		}
+		size, err := allocatedBytes(filepath.Join(slot, "src"), links)
+		if err != nil {
+			return err
+		}
+		visit(slotUsage{
+			Project: state.Project, Profile: state.Profile,
+			Pool: filepath.Base(filepath.Dir(slot)), Slot: state.Slot, AllocatedBytes: size,
+		}, state)
+		return nil
+	})
 }
 
 func sharedPaths(root string, paths []string) ([]string, error) {

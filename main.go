@@ -22,6 +22,8 @@ const usage = `BuildBerth · persistent local build workspaces
 
   buildberth run --project NAME --profile NAME [options] -- COMMAND [ARGS...]
   buildberth status
+  buildberth stats [--project NAME] [--since RFC3339] [--until RFC3339] [--json]
+  buildberth stats --machine NAME [--ssh NAME=HOST]... [--from NAME=FILE]...
   buildberth usage [--shared DIR]...
   buildberth prune [--days 30] [--project NAME] [--apply]
   buildberth prune --pool POOL_ID [--days 0] [--project NAME] [--apply]
@@ -72,6 +74,8 @@ func cli(args []string) (int, error) {
 	case "-h", "--help", "help":
 		fmt.Println(usage)
 		return 0, nil
+	case "stats":
+		return statsCLI(fs, args[1:])
 	case "usage":
 		var shared []string
 		fs.Func("shared", "include an absolute native cache directory in the report (repeatable)", func(path string) error {
@@ -146,7 +150,10 @@ func cli(args []string) (int, error) {
 			if err != nil || state == nil {
 				return err
 			}
-			return json.NewEncoder(os.Stdout).Encode(state)
+			return json.NewEncoder(os.Stdout).Encode(struct {
+				*record
+				Pool string `json:"pool"`
+			}{state, filepath.Base(filepath.Dir(slot))})
 		}); err != nil {
 			return 125, err
 		}
@@ -229,7 +236,7 @@ func cli(args []string) (int, error) {
 }
 
 func elapsed(start time.Time) float64 { return math.Round(time.Since(start).Seconds()*1000) / 1000 }
-func run(c config) (int, error) {
+func run(c config) (code int, err error) {
 	start := time.Now()
 	root, repo, err := checkoutStorage()
 	if err != nil {
@@ -250,8 +257,18 @@ func run(c config) (int, error) {
 	if err != nil {
 		return 125, err
 	}
+	event := runEvent{Pool: filepath.Base(pool), Profile: c.profile}
+	defer func() {
+		event.Finished = time.Now().UTC()
+		event.Total = elapsed(start)
+		event.Exit = code
+		if err := appendHistory(root, event); err != nil {
+			fmt.Fprintln(os.Stderr, "buildberth: could not record usage history:", err)
+		}
+	}()
 	queued := time.Now()
 	slot, lock, err := acquire(pool, c.slots, time.Duration(c.wait*1e9))
+	event.Wait = elapsed(queued)
 	if err != nil {
 		return 125, err
 	}
@@ -272,7 +289,8 @@ func run(c config) (int, error) {
 	}
 	state := record{
 		Format: 1, Project: c.project, Profile: c.profile, Slot: slotNumber(slot),
-		Commit: commit, Subdir: c.subdir, Paths: c.paths, Wait: elapsed(queued),
+		Commit: commit, Subdir: c.subdir, Paths: c.paths, Wait: event.Wait,
+		PoolConfig: &poolConfig{Keep: append([]string{}, c.keep...), Swift: c.swift},
 	}
 	inputLabel := commit
 	if c.worktree {
@@ -301,18 +319,25 @@ func run(c config) (int, error) {
 	if err := makeDir(src); err != nil {
 		return 125, err
 	}
-	if err := syncTree(src, tree, keep, captured, writeAfter, &state); err != nil {
-		return 125, err
+	syncErr := syncTree(src, tree, keep, captured, writeAfter, &state)
+	event.Sync = new(float64)
+	*event.Sync = elapsed(acquired)
+	if syncErr != nil {
+		return 125, syncErr
 	}
 	if captured != nil {
 		captured.Close()
 		captured = nil
 	}
 	state.Sync = elapsed(acquired)
+	*event.Sync = state.Sync
+	event.Synced = true
+	event.Written, event.Unchanged, event.Retained = state.Written, state.Unchanged, state.retained
 	fmt.Fprintf(os.Stderr, "buildberth: %s slot=%d written=%d unchanged=%d\n", inputLabel, state.Slot, state.Written, state.Unchanged)
 	ready := time.Now()
-	code, err := execute(c, src, lock, commit)
+	code, err = execute(c, src, lock, commit)
 	state.Command = elapsed(ready)
+	event.Command = &state.Command
 	state.Total = elapsed(start)
 	state.Exit = &code
 	state.Clean = code == 0 && err == nil

@@ -355,8 +355,14 @@ func (source blobSource) syncDir(dir string, node *entry, keep []string, s *reco
 	for _, item := range items {
 		name := item.Name()
 		child := node.children[name]
-		if item.IsDir() && (slices.Contains(keep, name) || (child != nil && child.oid == "")) {
-			continue
+		if item.IsDir() {
+			if slices.Contains(keep, name) {
+				s.retained++
+				continue
+			}
+			if child != nil && child.oid == "" {
+				continue
+			}
 		}
 		if child != nil && child.oid != "" && item.Type().IsRegular() {
 			continue

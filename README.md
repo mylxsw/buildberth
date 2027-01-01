@@ -143,7 +143,7 @@ buildberth prune --days 30 --project my-site
 buildberth prune --days 30 --project my-site --apply
 ~~~
 
-`status` prints the last record for each slot as JSON lines. A false `clean` value can mean a running, interrupted or failed job, or an interrupted cleanup.
+`status` prints the last record for each slot as JSON lines, with the full `pool` ID. To compare pools with the same project and profile, check `input` (worktree), `subdir`, `paths` and `pool_config` (the sorted retention list and whether Swift identity is enabled). Swift identity can also split pools when the toolchain, SDK, relevant environment or package inputs change. Slots written by older versions may lack `pool_config`. A false `clean` value can mean a running, interrupted or failed job, or an interrupted cleanup.
 
 `usage` prints a JSON object with allocated bytes per recorded slot's `src` tree, per explicitly supplied native cache directory, and their totals. Repeat `--shared` for additional existing directories. Use disjoint paths outside the pool. The scan counts a hard-linked file in the first tree where it finds it, scanning slots before shared directories. Removing the first link can shift those bytes to another tree's subtotal while the file stays in place. The scan measures directory entries without following nested symlinks. The report excludes pool control files and unrecognized directories. It is a best-effort snapshot during writes. Filesystem features such as copy-on-write extents can make these figures differ from actual free space changes.
 
@@ -163,6 +163,59 @@ buildberth usage
 `--pool` accepts one exact, case-sensitive ID. It defaults to `--days 0` so same-day slots can be retired. Supply `--days` to keep an age threshold. If supplied, `--project` must match the pool ID. The CLI checks each slot again during apply and reports locked slots as skipped. Retry after those builds finish if you still want to retire their cache.
 
 Cleanup proceeds slot by slot. If removal fails, fix the reported filesystem issue and preview again before applying. A partially removed slot is marked unclean so the next build drops retained outputs. Running the old configuration later will rebuild its workspace. The existing project and age cleanup commands are available on the old CLI as well, so check for `--pool` support before running this procedure.
+
+## Usage statistics
+
+~~~sh
+buildberth stats
+buildberth stats --project foliarc --since 2026-12-01T00:00:00Z --until 2027-01-01T00:00:00Z
+buildberth stats --machine nas --json
+~~~
+
+The default window covers the last 30 days. The start is inclusive and the end is exclusive, based on the run's completion time. The project filter applies to both history and current pools. Disk bytes and last activity describe the current storage and retained records, even when the run window is in the past.
+
+| Metric | Meaning |
+| --- | --- |
+| Runs, succeeded, failed | New CLI runs that reached pool setup and returned. Lease or slot setup failures after pool selection, nonzero command exits, timeouts and handled command interruptions count as failures. Argument, input and pool selection errors precede collection. A forced kill can interrupt collection. |
+| Input reuse and output hits | Among runs that finished syncing, an input reuse run left at least one source file unchanged. An output hit preserved at least one existing `--keep` directory. The report also counts written and unchanged files. The build tool's own cache counters measure compiler and dependency cache hits. |
+| Durations | Total, mean and median seconds for end-to-end run, lease wait, sync and command. Sync includes failed sync attempts. Command samples require reaching execution. Per-metric sample counts indicate which timings are available. |
+| Cold, warm and estimated savings | Successful runs are cold when they preserved zero output directories and warm when they preserved at least one. In each machine and pool, use the median cold sync + command time as the baseline per warm run, then subtract the observed warm sync + command total. Sum only groups with both samples in the window. A negative value means the observed warm runs were slower. Coverage is reported alongside the estimate. Keep each profile's workload comparable. Changes in inputs, build arguments, native caches and machine load can affect these timings. |
+| Disk, multiple pools, last activity | Allocated blocks in recorded slot source trees, measured the same way as `usage`. Duplicate candidates are distinct pool IDs for the same project and profile on one machine. Their combined size includes every candidate pool. Last activity is the latest retained event or slot state timestamp. |
+
+History lives in two private, rotating 4 MiB files inside `pools-v1/.history-v1`. The writer warns on a recording failure and preserves the original build result. The oldest retained event and rotation status are shown per machine so a wider query can be interpreted against the available history. Old v1 states supply disk and slot activity immediately. Run counts begin with the upgraded CLI. Pruning a slot leaves its retained run history in place.
+
+### Collect across machines
+
+After the reviewed change has landed, install the same merged revision for the account running builds on each Mac and the NAS. Check the version used by any scripts that pin an executable path. For machines with Go 1.23 or newer:
+
+~~~sh
+revision='<merged-commit>'
+command -v buildberth
+mkdir -p "$HOME/.local/bin"
+GOBIN="$HOME/.local/bin" go install "github.com/mylxsw/buildberth@$revision"
+"$HOME/.local/bin/buildberth" stats --help
+~~~
+
+If using archives from `make dist`, select the matching OS and architecture and install the executable in the same location. Use the same `BUILDBERTH_HOME` as existing jobs to keep using their slots. Configure it in the noninteractive SSH environment when builds use something other than the default. Use an SSH alias for each machine, with host keys and authentication already configured. From the NAS, for example:
+
+~~~sh
+buildberth stats --machine nas --ssh mac-pro=mac-pro --ssh mac-mini=mac-mini --ssh mac-air=mac-air
+buildberth stats --machine nas --ssh mac-pro=mac-pro --ssh mac-mini=mac-mini --ssh mac-air=mac-air --json
+~~~
+
+Replace the right-hand aliases with the destinations in your local SSH config. The collector uses the remote `PATH`, then checks `~/.local/bin` and `~/go/bin`. Verify the first matching executable supports `stats`. With an existing profile, run a normal build twice on each machine and confirm its run totals, timings and any observed reuse. A result with no history immediately after upgrade can still have current slot inventory.
+
+The query uses one common time window and calculates the fleet median from individual durations. The transfer includes project/profile labels, pool IDs, timestamps, timings, counts and disk sizes. It excludes commit IDs, checkout and retained paths, commands, output and environment values. If a machine is unavailable or responds with an incompatible snapshot, the report includes the available machines and their totals, identifies the failed machine, and exits with code 125. In JSON, require `complete: true` before treating the result as the full fleet.
+
+For a machine reached through a local runtime, such as the Mac Air `caiting` runtime, run the first command there and transfer its snapshot through the runtime's file handoff. Use the second command on the NAS. Set `until` to the same RFC3339 timestamp on both machines. Use identical `--since` and `--project` values if selecting them explicitly.
+
+~~~sh
+# Mac Air local runtime
+buildberth stats --snapshot --until "$until" > mac-air.json
+
+# NAS
+buildberth stats --until "$until" --machine nas --ssh mac-pro=mac-pro --ssh mac-mini=mac-mini --from mac-air=mac-air.json --json
+~~~
 
 ## Recovery and boundaries
 

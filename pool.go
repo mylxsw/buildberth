@@ -38,7 +38,15 @@ type record struct {
 	Command   float64  `json:"command_s"`
 	Total     float64  `json:"total_s"`
 	Exit      *int     `json:"exit_code,omitempty"`
-	savedAt   time.Time
+
+	PoolConfig *poolConfig `json:"pool_config,omitempty"`
+	savedAt    time.Time
+	retained   int
+}
+
+type poolConfig struct {
+	Keep  []string `json:"keep"`
+	Swift bool     `json:"swift"`
 }
 
 // Keep the v1 pool key byte-for-byte stable. The original format uses
