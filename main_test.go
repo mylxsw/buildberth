@@ -246,6 +246,20 @@ func TestLeaseCancellationAndPrune(t *testing.T) {
 		t.Fatal(got)
 	}
 	f.check(f.build("test ! -e .build", "--wait", "0"), 0)
+	history, err := collectStats(statsWindow{Since: time.Now().Add(-time.Hour), Until: time.Now()})
+	if err != nil || len(history.Runs) != 4 {
+		t.Fatalf("lease and cancellation history: %v, %v", history.Runs, err)
+	}
+	exits := make(map[int]int)
+	for _, event := range history.Runs {
+		exits[event.Exit]++
+		if event.Exit == 125 && event.Sync != nil {
+			t.Fatalf("busy run reported sync timing: %+v", event)
+		}
+	}
+	if exits[125] != 1 || exits[143] != 1 || exits[0] != 2 {
+		t.Fatalf("unexpected historical exits: %v", exits)
+	}
 	if out := f.check(f.cmd("prune", "--days", "0"), 0); strings.Count(out, "would purge") != 2 {
 		t.Fatal(out)
 	}
