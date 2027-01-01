@@ -38,14 +38,10 @@ func git(args ...string) *exec.Cmd {
 }
 
 func canonical(s string) string { return cases.Fold().String(norm.NFD.String(s)) }
-func snapshot(c config) (*entry, string, error) {
+func snapshot(c config, repo string) (*entry, string, error) {
 	if c.ref == "" {
-		changes, err := git("--no-optional-locks", "status", "--porcelain", "--untracked-files=normal").Output()
-		if err != nil {
+		if err := checkCleanCheckout(repo); err != nil {
 			return nil, "", err
-		}
-		if len(changes) > 0 {
-			return nil, "", errors.New("dirty checkout: use --worktree for local edits or --ref HEAD for committed input")
 		}
 		c.ref = "HEAD"
 	}
@@ -99,6 +95,99 @@ func snapshot(c config) (*entry, string, error) {
 		}
 	}
 	return root, commit, root.checkKeep(c.keep, "committed")
+}
+
+func checkCleanCheckout(repo string) error {
+	status := git("--no-optional-locks", "status", "--porcelain", "--untracked-files=normal")
+	status.Dir = repo
+	changes, err := status.Output()
+	if err != nil {
+		return fmt.Errorf("check Git status: %w", err)
+	}
+	if len(changes) > 0 {
+		return errors.New("dirty checkout: use --worktree for local edits or --ref HEAD for committed input")
+	}
+
+	// Status can ignore working files with these index bits. Read the bits
+	// even in sparse mode, where Git normally hides a skip bit on a present file.
+	index := git("-c", "core.sparseCheckout=false", "-c", "advice.sparseIndexExpanded=false", "ls-files", "-v", "-z")
+	index.Dir = repo
+	list, err := index.Output()
+	if err != nil {
+		return fmt.Errorf("check Git index flags: %w", err)
+	}
+	var skipped []string
+	for len(list) != 0 {
+		line, rest, ok := bytes.Cut(list, []byte{0})
+		if !ok || len(line) < 3 || line[1] != ' ' {
+			return errors.New("invalid Git index listing")
+		}
+		list = rest
+		switch tag := line[0]; {
+		case tag >= 'a' && tag <= 'z': // -v lowercases assume-unchanged entries, including 's'.
+			return fmt.Errorf("cannot verify clean checkout: assume-unchanged path %q. Clear the flag with git update-index --no-assume-unchanged from the repository root, use --worktree for local edits, or use --ref HEAD for committed input", line[2:])
+		case tag == 'S':
+			skipped = append(skipped, string(line[2:]))
+		}
+	}
+	if len(skipped) == 0 {
+		return nil
+	}
+	return checkSparsePaths(repo, skipped)
+}
+
+func checkSparsePaths(repo string, skipped []string) error {
+	hidden := func(path string) error {
+		return fmt.Errorf("cannot verify clean checkout: skip-worktree path %q. Clear the flag with git update-index --no-skip-worktree from the repository root before using --worktree, or use --ref HEAD for committed input", path)
+	}
+	config := git("config", "--bool", "--get", "core.sparseCheckout")
+	config.Dir = repo
+	enabled, err := config.Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+			return fmt.Errorf("check Git sparse-checkout config: %w", err)
+		}
+	}
+	if string(enabled) != "true\n" {
+		return hidden(skipped[0])
+	}
+
+	// Accept an omission only if the sparse rules exclude it and the path
+	// is absent on disk. A manual skip bit alone does not prove either.
+	rules := git("sparse-checkout", "check-rules", "-z")
+	rules.Dir = repo
+	rules.Stdin = strings.NewReader(strings.Join(skipped, "\x00") + "\x00")
+	included, err := rules.Output()
+	if err != nil {
+		return fmt.Errorf("cannot verify sparse-checkout rules for %q: %w. Use --ref HEAD for committed input", skipped[0], err)
+	}
+	if len(included) > 0 {
+		path, _, _ := bytes.Cut(included, []byte{0})
+		return hidden(string(path))
+	}
+
+	// Many skipped files share a parent directory that is absent.
+	missingParents := make(map[string]bool)
+	for _, path := range skipped {
+		if !filepath.IsLocal(path) || filepath.Clean(path) != path {
+			return hidden(path)
+		}
+		parent := filepath.Dir(path)
+		missing, checked := missingParents[parent]
+		if !checked {
+			_, err := os.Lstat(filepath.Join(repo, parent))
+			missing = errors.Is(err, os.ErrNotExist)
+			missingParents[parent] = missing
+		}
+		if missing {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(repo, path)); !errors.Is(err, os.ErrNotExist) {
+			return hidden(path)
+		}
+	}
+	return nil
 }
 
 // Select the directory by Git mode so a symlink or gitlink cannot select
